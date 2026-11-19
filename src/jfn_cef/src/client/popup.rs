@@ -2,6 +2,7 @@ use cef::rc::Rc;
 use cef::{
     ImplBrowserHost, ImplTask, KeyEvent, Task, ThreadId, WrapTask, post_task, sys, wrap_task,
 };
+use jfn_platform_abi::WindowStateError;
 use std::sync::Arc;
 
 use crate::platform_ops::{MenuDelivery, MenuItem, MenuRequest, MenuSelection};
@@ -44,18 +45,30 @@ impl Inner {
         p.requested = false;
     }
 
-    fn popup_at(&self, x: i32, y: i32) -> Option<PopupAt> {
+    fn popup_at(&self, x: i32, y: i32) -> Result<PopupAt, WindowStateError> {
         match self.dropdown() {
             MenuDelivery::Host(_) => jfn_input::web_to_window_point(
                 jfn_platform_abi::WebPoint::from_view(f64::from(x), f64::from(y)),
             )
             .map(|(point, basis)| PopupAt::Window(point, basis)),
-            MenuDelivery::Composited | MenuDelivery::Page => Some(PopupAt::View(x, y)),
+            MenuDelivery::Composited | MenuDelivery::Page => Ok(PopupAt::View(x, y)),
+        }
+    }
+
+    fn report_popup_at(e: &WindowStateError) {
+        match e {
+            WindowStateError::NoWindow
+            | WindowStateError::WebOffsetUnstated
+            | WindowStateError::NoPlatform => {}
+            e => jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("popup position: window state: {e}"),
+            ),
         }
     }
 
     pub(crate) fn on_popup_show(&self, show: bool) {
-        tracing::debug!(target: "menu", "OnPopupShow({show})");
         {
             let mut p = self.popup.lock();
             p.visible = show;
@@ -69,8 +82,13 @@ impl Inner {
     }
 
     pub(crate) fn on_popup_size(self: &Arc<Self>, x: i32, y: i32, w: i32, h: i32) {
-        tracing::debug!(target: "menu", "OnPopupSize({x},{y} {w}x{h})");
-        let at = self.popup_at(x, y);
+        let at = match self.popup_at(x, y) {
+            Ok(at) => Some(at),
+            Err(e) => {
+                Self::report_popup_at(&e);
+                None
+            }
+        };
         {
             let mut p = self.popup.lock();
             if p.requested {
@@ -91,21 +109,18 @@ impl Inner {
         selectable: Vec<i32>,
         anchor: Option<(i32, i32)>,
     ) {
-        tracing::debug!(
-            target: "menu",
-            "popupOptions reply: {} options, selected {selected}, {} selectable, anchor {anchor:?}",
-            opts.len(),
-            selectable.len(),
-        );
         let anchor = anchor.map(|(x, y)| self.popup_at(x, y));
+        if let Some(Err(e)) = &anchor {
+            Self::report_popup_at(e);
+        }
         {
             let mut p = self.popup.lock();
             p.options = opts;
             p.selected_idx = selected;
             p.selectable = selectable;
             match anchor {
-                Some(None) => p.rect = None,
-                Some(at) => p.anchor = at,
+                Some(Err(_)) => p.rect = None,
+                Some(Ok(at)) => p.anchor = Some(at),
                 None => {}
             }
             p.options_received = true;
@@ -117,11 +132,6 @@ impl Inner {
         let (at, w, h, opts, selected, selectable) = {
             let mut p = self.popup.lock();
             if !p.visible || !p.size_received || !p.options_received {
-                tracing::debug!(
-                    target: "menu",
-                    "try_show_popup waiting: visible={} size={} options={}",
-                    p.visible, p.size_received, p.options_received,
-                );
                 return;
             }
             p.size_received = false;
@@ -149,22 +159,7 @@ impl Inner {
                 let _ = post_task(ThreadId::UI, Some(&mut task));
             });
         });
-        let delivery = self.dropdown();
-        tracing::debug!(
-            target: "menu",
-            "opening dropdown via {} at {}, {w}x{h}, {} items",
-            match delivery {
-                MenuDelivery::Host(_) => "host",
-                MenuDelivery::Composited => "composited",
-                MenuDelivery::Page => "page",
-            },
-            match at {
-                PopupAt::Window(..) => "window point",
-                PopupAt::View(..) => "view point",
-            },
-            opts.len(),
-        );
-        match (delivery, at) {
+        match (self.dropdown(), at) {
             (MenuDelivery::Host(host), PopupAt::Window(anchor, basis)) => {
                 let handle = host.open(MenuRequest {
                     items: options_as_items(&opts),
