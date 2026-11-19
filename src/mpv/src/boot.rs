@@ -56,6 +56,7 @@ pub struct JfnMpvBoot {
     /// own window.
     pub wid: i64,
     pub force_window_position: bool,
+    pub screen: BootScreen,
     pub window_maximized_at_boot: bool,
     /// libmpv log-message subscription level (`"no"`, `"error"`,
     /// `"warn"`, `"info"`, `"v"`, `"debug"`, `"trace"`).
@@ -73,6 +74,12 @@ pub struct JfnMpvBoot {
     /// Forward playback buffer in MiB (`--demuxer-max-bytes`). Values <= 0 leave
     /// mpv's own default in place.
     pub cache_size_mb: i32,
+}
+
+pub enum BootScreen {
+    Default,
+    Index(usize),
+    Name(String),
 }
 
 /// Owns the Handle for the rest of the process. `mpv_terminate_destroy`
@@ -299,6 +306,11 @@ fn apply_boot_options(handle: &Handle, boot: &JfnMpvBoot) -> crate::error::Resul
     }
     if boot.force_window_position {
         set("force-window-position", "yes")?;
+    }
+    match &boot.screen {
+        BootScreen::Default => {}
+        BootScreen::Index(index) => set("screen", &index.to_string())?,
+        BootScreen::Name(name) => set("screen-name", name.as_str())?,
     }
     if boot.window_maximized_at_boot {
         set("window-maximized", "yes")?;
