@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
 use jfn_mpv::{Event, PropertyValue};
 use jfn_platform_abi::{ExtentError, LogicalSize, Scale, WindowStateError};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::ffi::post as post_input;
 use crate::ingest::{
@@ -705,8 +705,10 @@ fn observe_mpv_log(msg: &jfn_mpv::LogMessage) {
     report_rtx_status_from_log(&msg.text);
 }
 
-fn ingest_events(rx: Receiver<Event>) {
-    for event in rx {
+/// Body of the ingest thread. It makes synchronous platform calls, so it
+/// keeps its own thread and waits on its one channel with `blocking_recv`.
+fn ingest_events(mut rx: UnboundedReceiver<Event>) {
+    while let Some(event) = rx.blocking_recv() {
         if let Event::PropertyChange { id, ref value, .. } = event {
             if id == crate::ingest::observe_id::FULLSCREEN
                 && let PropertyValue::Flag(f) = value
