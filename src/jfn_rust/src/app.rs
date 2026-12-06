@@ -529,6 +529,8 @@ enum CleanupError {
     #[error("mpv termination unconfirmed: {0}")]
     Termination(String),
     #[error(transparent)]
+    Fonts(#[from] crate::shell::FontWarmupError),
+    #[error(transparent)]
     Shell(#[from] crate::shell::ShellShutdownError),
     #[error(transparent)]
     Cef(#[from] jfn_cef::ShutdownError),
@@ -855,8 +857,11 @@ impl Services {
     /// Everything [`Self::cleanup`] does ahead of the coordinator's shutdown.
     /// Playback, once stopped, is left in `stopped` for the caller.
     async fn drain(&mut self, stopped: &mut Option<StoppedPlayback>) -> Vec<CleanupError> {
-        if let Some(fonts) = self.fonts.take() {
-            let _ = fonts.join();
+        let mut failures = Vec::new();
+        if let Some(fonts) = self.fonts.take()
+            && let Err(error) = fonts.join()
+        {
+            failures.push(error.into());
         }
         plat().mpv_host().detach();
         if let Some(host) = plat().cef_host() {
@@ -865,7 +870,6 @@ impl Services {
         jfn_color::theme::jfn_theme_color_shutdown();
         *stopped = self.playback.take().map(PlaybackCoordination::stop);
         jfn_config::settings_shutdown_save_worker();
-        let mut failures = Vec::new();
         if let Some(shell) = self.shell.take()
             && let Err(error) = shell.shutdown().await
         {
