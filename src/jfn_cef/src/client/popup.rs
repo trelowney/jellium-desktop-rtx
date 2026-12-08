@@ -67,6 +67,7 @@ impl Inner {
     }
 
     pub(crate) fn on_popup_show(&self, show: bool) {
+        tracing::debug!(target: "menu", "OnPopupShow({show})");
         {
             let mut p = self.popup.lock();
             p.visible = show;
@@ -80,6 +81,7 @@ impl Inner {
     }
 
     pub(crate) fn on_popup_size(self: &Arc<Self>, x: i32, y: i32, w: i32, h: i32) {
+        tracing::debug!(target: "menu", "OnPopupSize({x},{y} {w}x{h})");
         let at = match self.popup_at(x, y) {
             Ok(at) => Some(at),
             Err(e) => {
@@ -109,6 +111,12 @@ impl Inner {
         selectable: Vec<i32>,
         anchor: Option<(i32, i32)>,
     ) {
+        tracing::debug!(
+            target: "menu",
+            "popupOptions reply: {} options, selected {selected}, {} selectable, anchor {anchor:?}",
+            opts.len(),
+            selectable.len(),
+        );
         let anchor = anchor.map(|(x, y)| self.popup_at(x, y));
         if let Some(Err(e)) = &anchor {
             Self::report_popup_at(e);
@@ -144,6 +152,11 @@ impl Inner {
         let (at, w, h, opts, selected, selectable) = {
             let mut p = self.popup.lock();
             if !p.visible || !p.size_received || !p.options_received {
+                tracing::debug!(
+                    target: "menu",
+                    "try_show_popup waiting: visible={} size={} options={}",
+                    p.visible, p.size_received, p.options_received,
+                );
                 return Ok(());
             }
             p.size_received = false;
@@ -177,7 +190,22 @@ impl Inner {
                 }
             });
         });
-        match (self.dropdown(), at) {
+        let delivery = self.dropdown();
+        tracing::debug!(
+            target: "menu",
+            "opening dropdown via {} at {}, {w}x{h}, {} items",
+            match delivery {
+                MenuDelivery::Host(_) => "host",
+                MenuDelivery::Composited => "composited",
+                MenuDelivery::Page => "page",
+            },
+            match at {
+                PopupAt::Window(..) => "window point",
+                PopupAt::View(..) => "view point",
+            },
+            opts.len(),
+        );
+        match (delivery, at) {
             (MenuDelivery::Host(host), PopupAt::Window(anchor, basis)) => {
                 let opened = host.open(MenuRequest {
                     items: options_as_items(&opts),

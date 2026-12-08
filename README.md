@@ -32,7 +32,7 @@ A personal fork of [**jellium-desktop**](https://github.com/andrewrabert/jellium
 - **Reopens the way you closed it** — fullscreen if you quit in fullscreen, otherwise windowed at the last size and position (as Jellyfin Media Player did).
 - **Keyboard works right after switching back** — the keyboard (and a remote) works immediately after returning to the app with Alt+Tab or the taskbar, without clicking into the window first (upstream still needs that click).
 - **Distinct branding** — green icon and "Jellium Desktop RTX" title, so it's obvious which build is running.
-- **Version shows its origin** — the in-app version reads e.g. `RTX build 2026-09-20 (<commit>) - base jellium-desktop 0.1.0-dev@09de0a6`, so you always know the build date and which upstream commit it was made from.
+- **Version shows its origin** — the in-app version reads e.g. `RTX build 2026-09-20 (<commit>) - base jellium-desktop 0.1.0-dev@998efae`, so you always know the build date and which upstream commit it was made from.
 
 ## Requirements
 

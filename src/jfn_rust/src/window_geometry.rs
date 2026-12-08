@@ -46,8 +46,11 @@ impl WindowGeometryController {
     /// Read live state and write it back to config. Called at teardown before
     /// any thread-join that could hang.
     pub fn persist(&self) -> Result<(), WindowStateError> {
-        // Reopen the way it was closed: fullscreen or windowed.
-        jfn_config::set_window_fullscreen(self.source().snapshot().fullscreen);
+        // Reopen the way it was closed: fullscreen or windowed. Without a
+        // readable window state the saved choice is left as it was.
+        if let Ok(window) = self.source().window_state() {
+            jfn_config::set_window_fullscreen(window.fullscreen);
+        }
         let was_max_before_fs =
             jfn_playback::browser_sink::jfn_playback_was_maximized_before_fullscreen();
         if let Some(g) = geometry_to_persist(
