@@ -3,6 +3,15 @@
 All notable changes to this RTX fork. Newest first. Each release's notes are
 published from the matching section below.
 
+## 2026-12-08
+
+### Changed
+- **Based on the latest upstream jellium-desktop (`998efae`), with Chromium Embedded Framework 158** (was 156). What it brings on Windows:
+  - **The window opens on the screen it was closed on.** With more than one monitor, the app used to come back on the main one.
+  - **No more player errors after stopping a video.** Starting the next item after a stop logged "player cannot be null" errors, and an empty play queue logged a "queue invalid" warning; both are gone.
+  - Failures that were silently ignored inside the app are now written to the log, and the app no longer reports success when a background thread crashed on exit.
+- Everything specific to this fork works as before: RTX Video Super Resolution and HDR, the Playback Info rows, Dolby Vision handling, the buffer size setting, subtitle offset, Jellyfin Enhanced subtitle style and pause screen, the logo under the title, remote-control mode, Hard Reload, reopening in fullscreen, keyboard focus after Alt+Tab and the self-update.
+
 ## 2026-11-15
 
 ### Changed
