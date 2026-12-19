@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use crate::FrameSize;
-use crate::error::{Kind, SurfaceLost};
+use crate::error::{DeviceFailure, Kind, SurfaceLost};
 use crate::painter::{AlphaSource, Surface};
+use crate::refresh::DisplayRefresh;
 use crate::shared;
 use crate::swapchain::Swapchain;
 use crate::types::WindowTarget;
@@ -37,6 +38,7 @@ pub struct Surfaces {
     // acquire fatally panics. Configure takes the write side, submit the read.
     pub(crate) submit_gate: parking_lot::RwLock<()>,
     can_import_shared: bool,
+    pub(crate) refresh: DisplayRefresh,
 }
 
 /// The display server the process presents on, which decides the adapter
@@ -58,7 +60,7 @@ impl Surfaces {
         surface.configure(&self.device, config);
     }
 
-    pub(crate) fn pipeline(&self, alpha: AlphaSource) -> &wgpu::RenderPipeline {
+    pub(crate) const fn pipeline(&self, alpha: AlphaSource) -> &wgpu::RenderPipeline {
         match alpha {
             AlphaSource::Premultiplied => &self.pipeline,
             AlphaSource::Straight => &self.pipeline_premultiplied,
@@ -75,28 +77,45 @@ impl Surfaces {
     /// connection on the real server. It also completes before mpv's VO thread
     /// is spawned; otherwise two threads read a half-populated ICD dispatch
     /// table and the NVIDIA proprietary driver crashes.
+    ///
+    /// `on_failure` takes every failure of the device that no call returns, on
+    /// the thread wgpu reports it on.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when no adapter or device can be opened.
     #[cfg(target_os = "linux")]
-    pub async fn open(display: DisplayServer) -> Result<Self, SurfaceLost> {
+    pub async fn open(
+        display: DisplayServer,
+        refresh: DisplayRefresh,
+        on_failure: impl Fn(DeviceFailure) + Send + Sync + 'static,
+    ) -> Result<Self, SurfaceLost> {
         let instance = build_instance();
         let adapters = usable_adapters(&instance).await;
         let chosen = match display {
-            DisplayServer::X11 => on_render_node(&adapters, crate::egl::x11_render_node()),
+            DisplayServer::X11 => on_render_node(
+                &adapters,
+                crate::egl::x11_render_node().map_err(Kind::RenderNode)?,
+            )?,
             DisplayServer::Wayland => best_ranked(&adapters).map(|adapter| (adapter, true)),
         };
-        Self::on_adapter(instance, chosen).await
+        Self::on_adapter(instance, chosen, refresh, on_failure).await
     }
 
     /// Open the process's wgpu device, on the best-ranked adapter: this
     /// platform has one backend and no window system to ask.
     ///
     /// wgpu's adapter and device requests are futures; the caller awaits
-    /// them.
+    /// them. `on_failure` takes every failure of the device that no call
+    /// returns, on the thread wgpu reports it on.
     #[cfg(not(target_os = "linux"))]
-    pub async fn open() -> Result<Self, SurfaceLost> {
+    pub async fn open(
+        refresh: DisplayRefresh,
+        on_failure: impl Fn(DeviceFailure) + Send + Sync + 'static,
+    ) -> Result<Self, SurfaceLost> {
         let instance = build_instance();
         let adapters = usable_adapters(&instance).await;
         let chosen = best_ranked(&adapters).map(|adapter| (adapter, true));
-        Self::on_adapter(instance, chosen).await
+        Self::on_adapter(instance, chosen, refresh, on_failure).await
     }
 
     /// Open the device on the adapter `chosen` names, with whether that adapter
@@ -104,6 +123,8 @@ impl Surfaces {
     async fn on_adapter(
         instance: wgpu::Instance,
         chosen: Option<(wgpu::Adapter, bool)>,
+        refresh: DisplayRefresh,
+        on_failure: impl Fn(DeviceFailure) + Send + Sync + 'static,
     ) -> Result<Self, SurfaceLost> {
         let (adapter, device_matched) = chosen.ok_or(Kind::NoAdapter)?;
         let info = adapter.get_info();
@@ -115,11 +136,17 @@ impl Surfaces {
             import_capable,
         } = opened;
 
-        device.set_device_lost_callback(|reason, msg| {
-            tracing::error!("gpu_paint: DEVICE LOST: {reason:?}: {msg}");
+        let on_failure = Arc::new(on_failure);
+        device.set_device_lost_callback({
+            let on_failure = Arc::clone(&on_failure);
+            move |reason, message| {
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    on_failure(DeviceFailure::Lost { reason, message });
+                }
+            }
         });
-        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
-            tracing::error!("gpu_paint: wgpu error: {e}");
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            on_failure(DeviceFailure::Uncaptured(error));
         }));
 
         // Importing needs both halves: this device's import path must be live,
@@ -154,17 +181,21 @@ impl Surfaces {
             pipeline_premultiplied,
             submit_gate: parking_lot::RwLock::new(()),
             can_import_shared,
+            refresh,
         })
     }
 
     /// Whether this device can import shared buffers. Whether the producer can
     /// make them is not answered here.
-    pub fn can_import_shared(&self) -> bool {
+    pub const fn can_import_shared(&self) -> bool {
         self.can_import_shared
     }
 
     /// Bind a swapchain to one window. `size` seeds the swapchain extent; the
     /// surface takes its frame kind from the first frame presented to it.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the window's surface cannot be created.
     pub fn new_surface(
         self: &Arc<Self>,
         target: WindowTarget,
@@ -177,6 +208,9 @@ impl Surfaces {
     ///
     /// Format, present mode and composite-alpha mode come from the same
     /// per-target policy [`Surface`] uses.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the window's surface cannot be created.
     pub fn new_swapchain(
         self: &Arc<Self>,
         target: WindowTarget,
@@ -185,21 +219,20 @@ impl Surfaces {
         Swapchain::new(Arc::clone(self), target, size)
     }
 
-    pub fn adapter(&self) -> &wgpu::Adapter {
+    /// The display the surfaces present on.
+    pub const fn refresh(&self) -> &DisplayRefresh {
+        &self.refresh
+    }
+
+    pub const fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
     }
 
-    /// The LUID of the adapter this device was opened on, packed high:low.
-    #[cfg(windows)]
-    pub fn adapter_luid(&self) -> Option<i64> {
-        shared::adapter_luid(&self.adapter)
-    }
-
-    pub fn device(&self) -> &wgpu::Device {
+    pub const fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub const fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
 }
@@ -283,12 +316,12 @@ fn build_pipeline(
             module: shader,
             entry_point: Some("vs_main"),
             buffers: &[],
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment_entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: FORMAT,
                 blend: None,
@@ -375,19 +408,19 @@ fn best_ranked(adapters: &[wgpu::Adapter]) -> Option<wgpu::Adapter> {
         .cloned()
 }
 
-/// The adapter on `node`, and whether it is the one asked for. A miss is not
-/// fatal — it only means shared import is unavailable.
 #[cfg(target_os = "linux")]
 fn on_render_node(
     adapters: &[wgpu::Adapter],
     node: Option<shared::RenderNode>,
-) -> Option<(wgpu::Adapter, bool)> {
-    if let Some(want) = node
-        && let Some(found) = adapters.iter().find(|a| shared::adapter_matches(a, want))
-    {
-        return Some((found.clone(), true));
+) -> Result<Option<(wgpu::Adapter, bool)>, SurfaceLost> {
+    if let Some(want) = node {
+        for adapter in adapters {
+            if shared::adapter_matches(adapter, want)? {
+                return Ok(Some((adapter.clone(), true)));
+            }
+        }
     }
     // With no node to match against, the best adapter is as good as it gets
     // and counts as matched; a node we asked for and missed does not.
-    Some((best_ranked(adapters)?, node.is_none()))
+    Ok(best_ranked(adapters).map(|adapter| (adapter, node.is_none())))
 }

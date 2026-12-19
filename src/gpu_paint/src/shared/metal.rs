@@ -11,7 +11,7 @@ use crate::SharedTexture;
 use crate::error::SurfaceLost;
 use crate::shared::{ImportFailed, Imported, Opened};
 
-pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+pub async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("jfn_gpu_paint device"),
@@ -38,7 +38,7 @@ pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, Surfa
 /// The extent is part of the key because the producer hands the same address
 /// back at a new size after a relayout; keying on identity alone samples a
 /// wrapper built over the old size.
-pub(crate) struct Importer {
+pub struct Importer {
     cached: Option<Cached>,
 }
 
@@ -55,8 +55,10 @@ impl Importer {
     pub(crate) fn new() -> Self {
         Self { cached: None }
     }
+}
 
-    pub(crate) fn import(
+impl super::Import for Importer {
+    fn import(
         &mut self,
         device: &wgpu::Device,
         frame: &SharedTexture,
@@ -86,7 +88,7 @@ impl Importer {
             });
         }
 
-        let (mtl_format, format) = formats(io_surface.pixel_format());
+        let (mtl_format, format) = formats(io_surface.pixel_format())?;
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 mtl_format,
@@ -153,22 +155,25 @@ impl Importer {
     }
 }
 
-/// `'RGBA'`; anything else takes the BGRA path this platform has always
-/// assumed, rather than dropping a frame over an unrecognised tag.
 const IO_SURFACE_RGBA: u32 = u32::from_be_bytes(*b"RGBA");
+const IO_SURFACE_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
-fn formats(pixel_format: u32) -> (MTLPixelFormat, wgpu::TextureFormat) {
-    if pixel_format == IO_SURFACE_RGBA {
-        (MTLPixelFormat::RGBA8Unorm, wgpu::TextureFormat::Rgba8Unorm)
-    } else {
-        (MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)
+fn formats(pixel_format: u32) -> Result<(MTLPixelFormat, wgpu::TextureFormat), ImportFailed> {
+    match pixel_format {
+        IO_SURFACE_RGBA => Ok((MTLPixelFormat::RGBA8Unorm, wgpu::TextureFormat::Rgba8Unorm)),
+        IO_SURFACE_BGRA => Ok((MTLPixelFormat::BGRA8Unorm, wgpu::TextureFormat::Bgra8Unorm)),
+        _ => {
+            tracing::warn!("gpu_paint: IOSurface pixel format {pixel_format:#010x}");
+            Err(ImportFailed("unsupported IOSurface pixel format"))
+        }
     }
 }
 
 /// Metal has no queue-family ownership to transfer.
-pub(crate) fn acquire_barrier(
+pub fn acquire_barrier(
     _device: &wgpu::Device,
     _encoder: &mut wgpu::CommandEncoder,
     _image: u64,
-) {
+) -> Result<(), ImportFailed> {
+    Ok(())
 }

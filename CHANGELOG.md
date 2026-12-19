@@ -3,6 +3,15 @@
 All notable changes to this RTX fork. Newest first. Each release's notes are
 published from the matching section below.
 
+## 2026-12-19
+
+### Changed
+- **Based on the latest upstream jellium-desktop (`6332e92`), still on Chromium Embedded Framework 158.** What it brings on Windows:
+  - **The app now owns its window, and the video player runs inside it.** Before, the player created the window and the app attached itself to it. Moving, resizing, fullscreen and switching between windows no longer go through the player.
+  - Failures inside the app are collected in one place and written to the log with their cause.
+- **A minor failure never closes the app.** Upstream now shuts the app down on many small failures. Here they are written to the log and playback goes on, for example when Windows refuses to keep the screen awake, a media key fails, the page asks for a track that doesn't exist, or a single frame can't be drawn.
+- Everything specific to this fork works as before: RTX Video Super Resolution and HDR, the Playback Info rows, Dolby Vision handling, the buffer size setting, subtitle offset, Jellyfin Enhanced subtitle style and pause screen, the logo under the title, remote-control mode, Hard Reload, reopening in fullscreen, keyboard focus after Alt+Tab and the self-update.
+
 ## 2026-12-08
 
 ### Changed

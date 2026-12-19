@@ -96,7 +96,7 @@ impl Swapchain {
         self.configure();
     }
 
-    pub fn format(&self) -> wgpu::TextureFormat {
+    pub const fn format(&self) -> wgpu::TextureFormat {
         self.config.format
     }
 
@@ -107,20 +107,24 @@ impl Swapchain {
     /// [`Acquired::Deferred`] instead of retrying against the same
     /// configuration. Under [`ConfigureSite::Owner`] every stale outcome
     /// returns `Deferred`.
-    pub fn acquire(&mut self) -> Acquired {
-        use wgpu::CurrentSurfaceTexture::*;
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the swapchain is not valid to acquire from.
+    pub fn acquire(&mut self) -> Result<Acquired, SurfaceLost> {
+        use wgpu::CurrentSurfaceTexture::{
+            Lost, Occluded, Outdated, Suboptimal, Success, Timeout, Validation,
+        };
         let mut reconfigured = false;
         loop {
             let texture = match self.surface.get_current_texture() {
-                Success(texture) => texture,
                 // The owner configures, and it is not this thread; its next
                 // resize rebuilds the swapchain.
                 Suboptimal(_) | Lost | Outdated if self.configure_site == ConfigureSite::Owner => {
-                    return Acquired::Deferred(Deferred::new());
+                    return Ok(Acquired::Deferred(Deferred::new(&self.ctx.refresh)));
                 }
                 // Usable, but the swapchain no longer matches the surface.
                 // Present it; the next acquire reconfigures.
-                Suboptimal(texture) => texture,
+                Success(texture) | Suboptimal(texture) => texture,
                 // Stale swapchain, typically a resize.
                 Lost | Outdated if !reconfigured => {
                     reconfigured = true;
@@ -128,21 +132,18 @@ impl Swapchain {
                     continue;
                 }
                 Lost | Outdated | Timeout | Occluded => {
-                    return Acquired::Deferred(Deferred::new());
+                    return Ok(Acquired::Deferred(Deferred::new(&self.ctx.refresh)));
                 }
-                Validation => {
-                    tracing::error!("gpu_paint: swapchain acquire failed validation");
-                    return Acquired::Deferred(Deferred::new());
-                }
+                Validation => return Err(Kind::Acquire("validation").into()),
             };
             let view = texture
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            return Acquired::Frame(Frame {
+            return Ok(Acquired::Frame(Frame {
                 ctx: Arc::clone(&self.ctx),
                 texture,
                 view,
-            });
+            }));
         }
     }
 }
@@ -159,7 +160,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn view(&self) -> &wgpu::TextureView {
+    #[must_use]
+    pub const fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
@@ -171,7 +173,7 @@ impl Frame {
     /// keep `configure` off a live submit, and the submit is done once `encode`
     /// returns.
     pub fn present(self, encode: impl FnOnce(&wgpu::TextureView)) -> Presented {
-        let Frame { ctx, texture, view } = self;
+        let Self { ctx, texture, view } = self;
         {
             let _gate = ctx.submit_gate.read();
             encode(&view);
@@ -186,7 +188,10 @@ impl Frame {
     /// The texture goes back to the swapchain first, so the successor is the
     /// next texture the compositor gives. A swapchain with no texture this
     /// cycle returns [`Acquired::Deferred`], the retry it owes.
-    pub fn supersede(self, successor: &mut Swapchain) -> Acquired {
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the swapchain is not valid to acquire from.
+    pub fn supersede(self, successor: &mut Swapchain) -> Result<Acquired, SurfaceLost> {
         drop(self);
         successor.acquire()
     }

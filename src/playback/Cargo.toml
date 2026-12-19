@@ -2,6 +2,7 @@
 name = "jfn-playback"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 
 [lib]
@@ -10,6 +11,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 parking_lot.workspace = true
+jfn-color = { path = "../color" }
 jfn-mpv = { path = "../mpv" }
 jfn-platform-abi = { path = "../platform_abi" }
 jfn-js-json = { path = "../js_json" }

@@ -35,7 +35,7 @@ struct Held<F> {
 
 impl<F> Default for FrameRetry<F> {
     fn default() -> Self {
-        FrameRetry { held: None }
+        Self { held: None }
     }
 }
 
@@ -95,7 +95,7 @@ impl<'a> PaintFrame<'a> {
     pub fn accelerated(
         source: Arc<dyn FrameSource>,
         texture: jfn_gpu_paint::SharedTexture,
-    ) -> PaintFrame<'a> {
+    ) -> Self {
         PaintFrame {
             source,
             content: Content::Accelerated(texture),
@@ -107,7 +107,7 @@ impl<'a> PaintFrame<'a> {
         size: PhysicalSize,
         pixels: &'a [u8],
         dirty: &'a [JfnRect],
-    ) -> PaintFrame<'a> {
+    ) -> Self {
         PaintFrame {
             source,
             content: Content::Software {
@@ -118,11 +118,13 @@ impl<'a> PaintFrame<'a> {
         }
     }
 
-    pub fn content(&self) -> &Content<'a> {
+    #[must_use]
+    pub const fn content(&self) -> &Content<'a> {
         &self.content
     }
 
     /// The producer that owes this frame's successor.
+    #[must_use]
     pub fn source(&self) -> Arc<dyn FrameSource> {
         Arc::clone(&self.source)
     }
@@ -133,6 +135,7 @@ impl<'a> PaintFrame<'a> {
     }
 
     /// Discharges this frame by asking its producer for the successor.
+    #[must_use]
     pub fn supersede(self) -> Superseded {
         self.source.request_frame();
         Superseded(())

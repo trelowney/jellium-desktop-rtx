@@ -2,18 +2,20 @@
 
 mod redact;
 
-use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use time::OffsetDateTime;
 use time::format_description::FormatItem;
 use time::macros::format_description;
 
-use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
-use tracing_subscriber::{EnvFilter, Registry, filter::LevelFilter, fmt, layer::SubscriberExt};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry, filter::LevelFilter, fmt, layer::SubscriberExt, reload,
+};
 
 /// Subsystem a record is attributed to; each maps to one tracing target so
 /// filter directives such as `CEF=off` or `mpv=trace` address it by name.
@@ -38,16 +40,72 @@ pub enum Level {
 }
 
 impl Level {
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
-            Level::Trace => "TRACE",
-            Level::Debug => "DEBUG",
-            Level::Info => "INFO",
-            Level::Warn => "WARN",
-            Level::Error => "ERROR",
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum LogInitError {
+    #[error("logging has already started")]
+    AlreadyStarted,
+    #[error("log filter {filter:?}: {source}")]
+    Filter {
+        filter: String,
+        source: tracing_subscriber::filter::ParseError,
+    },
+    #[error("log file {}: {source}", .path.display())]
+    File { path: PathBuf, source: io::Error },
+    #[error("log console: {0}")]
+    Console(#[source] io::Error),
+    #[error("stderr capture: {0}")]
+    StderrCapture(#[source] io::Error),
+    #[error(transparent)]
+    Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
+    #[error("log reload: {0}")]
+    Reload(#[source] reload::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LogFailure {
+    #[error("log console: {0}")]
+    Console(#[source] io::Error),
+    #[error("log file: {0}")]
+    File(#[source] io::Error),
+    #[error("stderr capture: {0}")]
+    StderrCapture(#[source] io::Error),
+    #[error("stderr capture ended in a panic")]
+    StderrCapturePanicked,
+    #[error("stderr capture ended in a panic, and stderr was not restored: {0}")]
+    StderrCapturePanickedUnrestored(#[source] io::Error),
+    #[error("log timestamp: {0}")]
+    Timestamp(#[from] time::Error),
+    #[error("log message: {0}")]
+    Message(#[from] std::fmt::Error),
+}
+
+/// The stderr the process started with, which logging does not capture.
+#[derive(Clone)]
+pub struct Console(imp::StderrWriter);
+
+impl Write for Console {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Takes every logging failure that no call returns, on the thread it happens
+/// on. It must not log.
+type OnFailure = Arc<dyn Fn(LogFailure) + Send + Sync>;
 
 // =====================================================================
 // Rotating file writer
@@ -68,7 +126,7 @@ impl RotatingFile {
     fn open(path: PathBuf, max_bytes: u64, max_backups: usize) -> io::Result<Self> {
         // Start each run with a fresh file; prior run's contents shift into
         // the backup chain.
-        shift_backups(&path, max_backups);
+        shift_backups(&path, max_backups)?;
         let file = File::create(&path)?;
         Ok(Self {
             path,
@@ -81,19 +139,26 @@ impl RotatingFile {
 
     fn rotate(&mut self) -> io::Result<()> {
         self.file.flush()?;
-        shift_backups(&self.path, self.max_backups);
+        shift_backups(&self.path, self.max_backups)?;
         self.file = File::create(&self.path)?;
         self.bytes_written = 0;
         Ok(())
     }
 }
 
-fn shift_backups(path: &Path, max_backups: usize) {
-    let _ = std::fs::remove_file(backup_path(path, max_backups));
+fn shift_backups(path: &Path, max_backups: usize) -> io::Result<()> {
+    let shifted = |shift: io::Result<()>| match shift {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        shift => shift,
+    };
+    shifted(std::fs::remove_file(backup_path(path, max_backups)))?;
     for i in (1..max_backups).rev() {
-        let _ = std::fs::rename(backup_path(path, i), backup_path(path, i + 1));
+        shifted(std::fs::rename(
+            backup_path(path, i),
+            backup_path(path, i + 1),
+        ))?;
     }
-    let _ = std::fs::rename(path, backup_path(path, 1));
+    shifted(std::fs::rename(path, backup_path(path, 1)))
 }
 
 fn backup_path(path: &Path, n: usize) -> PathBuf {
@@ -118,18 +183,48 @@ impl Write for RotatingFile {
     }
 }
 
+struct LogDestination<W> {
+    writer: W,
+    failure: fn(io::Error) -> LogFailure,
+    on_failure: OnFailure,
+}
+
+impl<W> LogDestination<W> {
+    fn reported<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        result.map_err(|e| {
+            let kind = e.kind();
+            if kind != io::ErrorKind::Interrupted {
+                (self.on_failure)((self.failure)(e));
+            }
+            kind.into()
+        })
+    }
+}
+
+impl<W: Write> Write for LogDestination<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.writer.write(buf);
+        self.reported(written)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let flushed = self.writer.flush();
+        self.reported(flushed)
+    }
+}
+
 // =====================================================================
 // Per-OS console writer + stderr capture
 // =====================================================================
 
 #[cfg(unix)]
 mod imp {
-    use super::{Category, Level, emit};
+    use super::{Category, Level, LogFailure, OnFailure, emit};
     use nix::errno::Errno;
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use nix::unistd::{dup, dup2_stderr, isatty, pipe, read, write};
     use std::io::{self, Write};
     use std::os::fd::OwnedFd;
+    use std::sync::Arc;
     use std::thread::{self, JoinHandle};
 
     use tokio::io::Interest;
@@ -139,37 +234,36 @@ mod imp {
     // Holds a dup of the original stderr taken before StderrCapture's
     // dup2 redirect; writing via io::stderr() here would feed each log
     // line back into the capture pipe.
-    pub(super) struct StderrWriter {
-        fd: Option<OwnedFd>,
+    #[derive(Clone)]
+    pub struct StderrWriter {
+        fd: Arc<OwnedFd>,
     }
 
     impl Write for StderrWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            match &self.fd {
-                Some(fd) => Ok(write(fd, buf)?),
-                None => Err(Errno::EBADF.into()),
-            }
+            Ok(write(&self.fd, buf)?)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
 
-    pub(super) fn make_console_writer() -> (StderrWriter, bool) {
-        let fd = dup(io::stderr()).ok();
-        let is_tty = fd.as_ref().is_some_and(|fd| isatty(fd).unwrap_or(false));
-        (StderrWriter { fd }, is_tty)
+    pub fn make_console_writer() -> io::Result<(StderrWriter, bool)> {
+        let fd = dup(io::stderr())?;
+        let is_tty = isatty(&fd)?;
+        Ok((StderrWriter { fd: Arc::new(fd) }, is_tty))
     }
 
-    pub(super) struct StderrCapture {
-        original_fd: Option<OwnedFd>,
-        stop: Option<oneshot::Sender<()>>,
-        join: Option<JoinHandle<()>>,
+    pub struct StderrCapture {
+        original_fd: OwnedFd,
+        stop: oneshot::Sender<()>,
+        join: JoinHandle<()>,
     }
 
     impl StderrCapture {
-        /// `None` where stderr is not captured.
-        pub(super) fn start() -> io::Result<Option<Self>> {
+        /// `None` where stderr is not captured. A capture that fails says why to
+        /// `on_failure`.
+        pub(super) fn start(on_failure: OnFailure) -> io::Result<Option<Self>> {
             let original = dup(io::stderr())?;
             let (pipe_read, pipe_write) = pipe()?;
             // Only the read end is non-blocking.
@@ -191,48 +285,48 @@ mod imp {
             dup2_stderr(&pipe_write)?;
             drop(pipe_write);
 
-            let join = thread::spawn(move || rt.block_on(capture_loop(pipe_read, stopped)));
+            let join = thread::spawn(move || {
+                rt.block_on(async {
+                    if let Err(e) = capture_loop(pipe_read, stopped).await {
+                        on_failure(LogFailure::StderrCapture(e));
+                    }
+                });
+            });
 
-            Ok(Some(StderrCapture {
-                original_fd: Some(original),
-                stop: Some(stop),
-                join: Some(join),
+            Ok(Some(Self {
+                original_fd: original,
+                stop,
+                join,
             }))
         }
 
-        pub(super) fn stop(&mut self) {
+        pub(super) fn stop(self) -> Result<(), LogFailure> {
             // Order: restore STDERR FIRST (so any concurrent writer drains to
             // the real fd from now on), THEN wake the capture thread, THEN
             // join.
-            if let Some(original) = self.original_fd.take()
-                && let Err(e) = dup2_stderr(&original)
-            {
-                eprintln!("[logging] restoring stderr failed: {e}");
-            }
-            if let Some(stop) = self.stop.take() {
-                // An Err means the thread already ended on its own.
-                let _ = stop.send(());
-            }
-            if let Some(h) = self.join.take()
-                && let Err(e) = h.join()
-            {
-                eprintln!("[logging] stderr capture thread panicked: {e:?}");
+            let restored = dup2_stderr(&self.original_fd);
+            drop(self.stop);
+            let captured = self.join.join();
+            match (restored, captured) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(e), Ok(())) => Err(LogFailure::StderrCapture(e.into())),
+                (Ok(()), Err(_panic)) => Err(LogFailure::StderrCapturePanicked),
+                (Err(e), Err(_panic)) => Err(LogFailure::StderrCapturePanickedUnrestored(e.into())),
             }
         }
     }
 
-    async fn capture_loop(pipe_read: AsyncFd<OwnedFd>, mut stopped: oneshot::Receiver<()>) {
+    async fn capture_loop(
+        pipe_read: AsyncFd<OwnedFd>,
+        mut stopped: oneshot::Receiver<()>,
+    ) -> io::Result<()> {
         let mut buf = [0u8; 4096];
         let mut partial = Vec::<u8>::new();
         loop {
-            // Stop wins over a readable pipe; a dropped sender stops too.
             let mut ready = tokio::select! {
                 biased;
-                _ = &mut stopped => break,
-                ready = pipe_read.readable() => match ready {
-                    Ok(ready) => ready,
-                    Err(_) => break,
-                },
+                _ = &mut stopped => return Ok(()),
+                ready = pipe_read.readable() => ready?,
             };
             // Drain until the pipe is empty, checking for stop before each
             // further read; the select above checks it before the first.
@@ -243,21 +337,25 @@ mod imp {
                         ready.clear_ready();
                         break;
                     }
-                    Err(_) => return,
+                    Err(e) => return Err(e.into()),
                 };
                 if n == 0 {
-                    return;
+                    return Ok(());
                 }
                 partial.extend_from_slice(&buf[..n]);
                 while let Some(pos) = partial.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = partial.drain(..=pos).take(pos).collect();
                     if !line.is_empty() {
-                        let msg = String::from_utf8_lossy(&line).into_owned();
+                        let mut msg = String::new();
+                        for chunk in line.utf8_chunks() {
+                            msg.push_str(chunk.valid());
+                            msg.extend(chunk.invalid().escape_ascii().map(char::from));
+                        }
                         emit(Category::Cef, Level::Debug, &msg);
                     }
                 }
                 if !matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -274,23 +372,23 @@ mod imp {
         STD_ERROR_HANDLE, SetConsoleMode,
     };
 
-    fn enable_vt_mode() {
-        // Best-effort: tell conhost to honor ANSI SGR escapes on stderr.
-        // Win10+ supports ENABLE_VIRTUAL_TERMINAL_PROCESSING; older builds
-        // silently fail and we render with no color.
+    use super::LogFailure;
+
+    fn enable_vt_mode() -> io::Result<()> {
         unsafe {
             let h = GetStdHandle(STD_ERROR_HANDLE);
-            if h.is_null() || h == INVALID_HANDLE_VALUE {
-                return;
-            }
             let mut mode: CONSOLE_MODE = 0;
-            if GetConsoleMode(h, &mut mode) == 0 {
-                return;
+            if h == INVALID_HANDLE_VALUE
+                || GetConsoleMode(h, &mut mode) == 0
+                || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0
+            {
+                return Err(io::Error::last_os_error());
             }
-            SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
         }
+        Ok(())
     }
 
+    #[derive(Clone)]
     pub(super) struct StderrWriter;
 
     impl Write for StderrWriter {
@@ -302,40 +400,62 @@ mod imp {
         }
     }
 
-    pub(super) fn make_console_writer() -> (StderrWriter, bool) {
+    pub(super) fn make_console_writer() -> io::Result<(StderrWriter, bool)> {
         use std::io::IsTerminal;
         let is_tty = io::stderr().is_terminal();
         if is_tty {
-            enable_vt_mode();
+            enable_vt_mode()?;
         }
-        (StderrWriter, is_tty)
+        Ok((StderrWriter, is_tty))
     }
 
     pub(super) struct StderrCapture;
 
     impl StderrCapture {
-        pub(super) fn start() -> io::Result<Option<Self>> {
+        pub(super) fn start(_on_failure: super::OnFailure) -> io::Result<Option<Self>> {
             Ok(None)
         }
-        pub(super) fn stop(&mut self) {}
+        pub(super) fn stop(self) -> Result<(), LogFailure> {
+            Ok(())
+        }
     }
 }
 
 // =====================================================================
-// State
+// Running log
 // =====================================================================
 
-struct State {
-    active_log_path: String,
-    _console_guard: WorkerGuard,
-    _file_guard: Option<WorkerGuard>,
+/// The log from its start to its end.
+#[must_use = "the log runs until it is ended"]
+pub struct RunningLog {
+    output: reload::Handle<Box<dyn Layer<Registry> + Send + Sync>, Registry>,
+    buffered: UnboundedReceiver<BufferedRecord>,
+    console: Option<Console>,
+    console_records: Option<WorkerGuard>,
+    file_records: Option<WorkerGuard>,
     stderr_capture: Option<imp::StderrCapture>,
 }
 
-static STATE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
+struct BufferedRecord {
+    metadata: &'static tracing::Metadata<'static>,
+    fields: String,
+}
 
-fn state() -> &'static Mutex<Option<State>> {
-    STATE.get_or_init(|| Mutex::new(None))
+struct Buffer(UnboundedSender<BufferedRecord>);
+
+impl Layer<Registry> for Buffer {
+    fn on_event(&self, event: &Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, Registry>) {
+        let mut fields = String::new();
+        if fmt::format::DefaultFields::new()
+            .format_fields(Writer::new(&mut fields), event)
+            .is_ok()
+        {
+            let _ = self.0.send(BufferedRecord {
+                metadata: event.metadata(),
+                fields,
+            });
+        }
+    }
 }
 
 const ISO_FILE_FMT: &[FormatItem<'static>] =
@@ -397,106 +517,157 @@ fn emit(category: Category, level: Level, msg: &str) {
     with_category_target!(category, emit_at, level, msg);
 }
 
-/// True if the filter admits any TRACE-level callsite — used to decide
-/// whether to prepend HH:MM:SS.mmm on console lines.
-fn filter_is_trace(filter: &EnvFilter) -> bool {
-    filter.max_level_hint() == Some(LevelFilter::TRACE)
-}
-
-pub fn jfn_log_init(path: &str, filter: &str) {
-    let path_str = path.to_string();
-    let filter_str_raw = filter.to_string();
-    let filter_str = if filter_str_raw.trim().is_empty() {
-        "info".to_string()
-    } else {
-        filter_str_raw
-    };
-
-    // Bail early on second init: dispatcher is already installed and the
-    // capture pipe / guards live in STATE. Mirrors prior behavior.
-    {
-        let guard = state().lock();
-        if guard.is_some() {
-            return;
+impl RunningLog {
+    /// # Errors
+    /// Fails if a global tracing dispatcher is already installed or cannot be installed.
+    pub fn start() -> Result<Self, LogInitError> {
+        if tracing::dispatcher::has_been_set() {
+            return Err(LogInitError::AlreadyStarted);
         }
+        let (sender, receiver) = unbounded_channel();
+        let buffer: Box<dyn Layer<Registry> + Send + Sync> = Box::new(Buffer(sender));
+        let (layer, output) = reload::Layer::new(buffer);
+        tracing::dispatcher::set_global_default(tracing::Dispatch::new(
+            Registry::default().with(layer),
+        ))?;
+        Ok(Self {
+            output,
+            buffered: receiver,
+            console: None,
+            console_records: None,
+            file_records: None,
+            stderr_capture: None,
+        })
     }
 
-    // Capture a dup of stderr now so console writes survive the later
-    // dup2() redirect installed by StderrCapture, and aren't fed back into
-    // the capture pipe.
-    let (console_writer, is_tty) = imp::make_console_writer();
-    let color = is_tty && std::env::var_os("NO_COLOR").is_none();
-    let (console_nb, console_guard) = NonBlockingBuilder::default()
-        .lossy(true)
-        .finish(console_writer);
+    /// `on_failure` takes every later logging failure, on the thread it happens on.
+    /// It must not log; [`Self::console`] is where it can be printed.
+    ///
+    /// # Errors
+    pub fn reload(
+        &mut self,
+        path: Option<&Path>,
+        filter: &str,
+        on_failure: impl Fn(LogFailure) + Send + Sync + 'static,
+    ) -> Result<(), LogInitError> {
+        let filter = if filter.trim().is_empty() {
+            "info"
+        } else {
+            filter
+        };
+        let env_filter = EnvFilter::try_new(filter).map_err(|source| LogInitError::Filter {
+            filter: filter.to_owned(),
+            source,
+        })?;
+        let on_failure: OnFailure = Arc::new(on_failure);
 
-    let (file_nb, file_guard) = if !path_str.is_empty() {
-        match RotatingFile::open(PathBuf::from(&path_str), MAX_FILE_BYTES, MAX_BACKUPS) {
-            Ok(rf) => {
-                let (nb, g) = NonBlockingBuilder::default().lossy(true).finish(rf);
+        // Capture a dup of stderr now so console writes survive the later
+        // dup2() redirect installed by StderrCapture, and aren't fed back into
+        // the capture pipe.
+        let (console_writer, is_tty) = imp::make_console_writer().map_err(LogInitError::Console)?;
+        let console = Console(console_writer.clone());
+        let color = is_tty && std::env::var_os("NO_COLOR").is_none();
+        let (console_nb, console_guard) =
+            NonBlockingBuilder::default()
+                .lossy(true)
+                .finish(LogDestination {
+                    writer: console_writer,
+                    failure: LogFailure::Console,
+                    on_failure: Arc::clone(&on_failure),
+                });
+
+        let (file_nb, file_guard) = match path {
+            None => (None, None),
+            Some(path) => {
+                let file = RotatingFile::open(path.to_owned(), MAX_FILE_BYTES, MAX_BACKUPS)
+                    .map_err(|source| LogInitError::File {
+                        path: path.to_owned(),
+                        source,
+                    })?;
+                let (nb, g) = NonBlockingBuilder::default()
+                    .lossy(true)
+                    .finish(LogDestination {
+                        writer: file,
+                        failure: LogFailure::File,
+                        on_failure: Arc::clone(&on_failure),
+                    });
                 (Some(nb), Some(g))
             }
-            Err(_) => (None, None),
+        };
+
+        let trace_mode = env_filter.max_level_hint() == Some(LevelFilter::TRACE);
+
+        let console_layer = fmt::layer()
+            .event_format(ConsoleFormat {
+                trace_mode,
+                color,
+                on_failure: Arc::clone(&on_failure),
+            })
+            .with_writer(RedactMake {
+                writer: LogQueue(console_nb),
+                failure: LogFailure::Console,
+                on_failure: Arc::clone(&on_failure),
+            });
+
+        let file_layer = file_nb.map(|file_nb| {
+            fmt::layer()
+                .event_format(FileFormat {
+                    on_failure: Arc::clone(&on_failure),
+                })
+                .with_writer(RedactMake {
+                    writer: LogQueue(file_nb),
+                    failure: LogFailure::File,
+                    on_failure: Arc::clone(&on_failure),
+                })
+        });
+
+        self.output
+            .reload(
+                env_filter
+                    .and_then(console_layer)
+                    .and_then(file_layer)
+                    .boxed(),
+            )
+            .map_err(LogInitError::Reload)?;
+        while let Ok(record) = self.buffered.try_recv() {
+            let fields = record.metadata.fields();
+            if let Some(field) = fields.field("message")
+                && tracing::dispatcher::get_default(|dispatch| dispatch.enabled(record.metadata))
+            {
+                let message: &str = &record.fields;
+                tracing::Event::dispatch(
+                    record.metadata,
+                    &fields.value_set(&[(&field, Some(&message as &dyn tracing::Value))]),
+                );
+            }
         }
-    } else {
-        (None, None)
-    };
 
-    let env_filter = match EnvFilter::try_new(&filter_str) {
-        Ok(f) => f,
-        Err(_) => EnvFilter::new("info"),
-    };
+        let stderr_capture =
+            imp::StderrCapture::start(on_failure).map_err(LogInitError::StderrCapture)?;
 
-    let trace_mode = filter_is_trace(&env_filter);
+        self.console = Some(console);
+        self.console_records = Some(console_guard);
+        self.file_records = file_guard;
+        self.stderr_capture = stderr_capture;
+        Ok(())
+    }
 
-    let console_layer = fmt::layer()
-        .event_format(ConsoleFormat { trace_mode, color })
-        .with_writer(RedactMake(console_nb));
+    /// Where a failure the log cannot carry is printed. It outlives the log.
+    #[must_use]
+    pub fn console(&self) -> Option<Console> {
+        self.console.clone()
+    }
 
-    let subscriber = Registry::default().with(env_filter).with(console_layer);
-
-    // Add file layer conditionally without changing the subscriber type
-    // for the install call. SubscriberExt::with returns a new type each
-    // time, so we use boxed dispatch.
-    let dispatch: tracing::Dispatch = if let Some(file_nb) = file_nb {
-        let file_layer = fmt::layer()
-            .event_format(FileFormat)
-            .with_writer(RedactMake(file_nb));
-        subscriber.with(file_layer).into()
-    } else {
-        subscriber.into()
-    };
-
-    // Fail-soft: if a dispatcher was already installed (unlikely given
-    // the STATE.is_some() early-return above, but possible across crate
-    // boundaries in tests), proceed without panicking.
-    let _ = tracing::dispatcher::set_global_default(dispatch);
-
-    let stderr_capture = imp::StderrCapture::start().unwrap_or_else(|e| {
-        eprintln!("[logging] stderr capture unavailable: {e}");
-        None
-    });
-
-    let mut guard = state().lock();
-    *guard = Some(State {
-        active_log_path: path_str,
-        _console_guard: console_guard,
-        _file_guard: file_guard,
-        stderr_capture,
-    });
-}
-
-pub fn jfn_log_shutdown() {
-    let mut guard = state().lock();
-    if let Some(mut s) = guard.take() {
-        if let Some(mut cap) = s.stderr_capture.take() {
-            cap.stop();
-        }
+    /// # Errors
+    /// Fails when stderr could not be captured to the end or restored.
+    pub fn end(self) -> Result<(), LogFailure> {
+        let stopped = self.stderr_capture.map_or(Ok(()), imp::StderrCapture::stop);
         // Drop file guard first so the file worker flushes before the
         // console worker; final console line therefore appears after
         // file flush completes on exit.
-        s._file_guard = None;
-        drop(s);
+        drop(self.file_records);
+        drop(self.console_records);
+        stopped
     }
 }
 
@@ -506,14 +677,6 @@ pub fn log_enabled(category: Category, level: Level) -> bool {
 
 pub fn log(category: Category, level: Level, msg: &str) {
     emit(category, level, msg);
-}
-
-pub fn active_path() -> String {
-    let guard = state().lock();
-    guard
-        .as_ref()
-        .map(|st| st.active_log_path.clone())
-        .unwrap_or_default()
 }
 
 // =====================================================================
@@ -527,19 +690,26 @@ use tracing_subscriber::{
 };
 
 /// Records only the `"message"` field; ignores any structured fields.
-#[derive(Default)]
-struct MsgVisitor(String);
+struct MsgVisitor(Result<String, std::fmt::Error>);
 
 impl tracing::field::Visit for MsgVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             use std::fmt::Write;
-            let _ = write!(self.0, "{value:?}");
+            let written = self
+                .0
+                .as_mut()
+                .map_or(Ok(()), |message| write!(message, "{value:?}"));
+            if let Err(e) = written {
+                self.0 = Err(e);
+            }
         }
     }
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.0.push_str(value);
+        if field.name() == "message"
+            && let Ok(message) = &mut self.0
+        {
+            message.push_str(value);
         }
     }
 }
@@ -547,10 +717,28 @@ impl tracing::field::Visit for MsgVisitor {
 struct ConsoleFormat {
     trace_mode: bool,
     color: bool,
+    on_failure: OnFailure,
 }
 
-fn level_to_local_level(l: &tracing::Level) -> Level {
-    match *l {
+fn write_timestamp(
+    w: &mut Writer<'_>,
+    format: &[FormatItem<'static>],
+    on_failure: &OnFailure,
+) -> std::fmt::Result {
+    let stamped = OffsetDateTime::now_local()
+        .map_err(time::Error::from)
+        .and_then(|now| now.format(format).map_err(time::Error::from));
+    match stamped {
+        Ok(stamp) => write!(w, "{stamp} "),
+        Err(e) => {
+            on_failure(e.into());
+            Err(std::fmt::Error)
+        }
+    }
+}
+
+const fn level_to_local_level(l: tracing::Level) -> Level {
+    match l {
         tracing::Level::TRACE => Level::Trace,
         tracing::Level::DEBUG => Level::Debug,
         tracing::Level::INFO => Level::Info,
@@ -559,8 +747,8 @@ fn level_to_local_level(l: &tracing::Level) -> Level {
     }
 }
 
-fn ansi_for(level: &tracing::Level) -> (&'static str, &'static str) {
-    match *level {
+const fn ansi_for(level: tracing::Level) -> (&'static str, &'static str) {
+    match level {
         tracing::Level::ERROR => ("\x1b[31m", "\x1b[0m"),
         tracing::Level::WARN => ("\x1b[33m", "\x1b[0m"),
         tracing::Level::INFO => ("\x1b[32m", "\x1b[0m"),
@@ -580,27 +768,32 @@ where
         mut w: Writer<'_>,
         event: &Event<'_>,
     ) -> std::fmt::Result {
-        if self.trace_mode
-            && let Ok(now) = OffsetDateTime::now_local()
-            && let Ok(s) = now.format(&CONSOLE_TRACE_FMT)
-        {
-            write!(w, "{s} ")?;
+        if self.trace_mode {
+            write_timestamp(&mut w, CONSOLE_TRACE_FMT, &self.on_failure)?;
         }
         let meta = event.metadata();
         let target = meta.target();
         if self.color {
-            let (open, close) = ansi_for(meta.level());
+            let (open, close) = ansi_for(*meta.level());
             write!(w, "{open}[{target}]{close} ")?;
         } else {
             write!(w, "[{target}] ")?;
         }
-        let mut v = MsgVisitor::default();
-        event.record(&mut v);
-        writeln!(w, "{}", v.0)
+        let mut visitor = MsgVisitor(Ok(String::new()));
+        event.record(&mut visitor);
+        match visitor.0 {
+            Ok(message) => writeln!(w, "{message}"),
+            Err(e) => {
+                (self.on_failure)(e.into());
+                Err(e)
+            }
+        }
     }
 }
 
-struct FileFormat;
+struct FileFormat {
+    on_failure: OnFailure,
+}
 
 impl<S, N> FormatEvent<S, N> for FileFormat
 where
@@ -613,21 +806,23 @@ where
         mut w: Writer<'_>,
         event: &Event<'_>,
     ) -> std::fmt::Result {
-        if let Ok(now) = OffsetDateTime::now_local()
-            && let Ok(s) = now.format(&ISO_FILE_FMT)
-        {
-            write!(w, "{s} ")?;
-        }
+        write_timestamp(&mut w, ISO_FILE_FMT, &self.on_failure)?;
         let meta = event.metadata();
-        let label = level_to_local_level(meta.level()).label();
+        let label = level_to_local_level(*meta.level()).label();
         write!(w, "{label}")?;
         for _ in label.len()..7 {
             w.write_char(' ')?;
         }
         write!(w, " [{}] ", meta.target())?;
-        let mut v = MsgVisitor::default();
-        event.record(&mut v);
-        writeln!(w, "{}", v.0)
+        let mut visitor = MsgVisitor(Ok(String::new()));
+        event.record(&mut visitor);
+        match visitor.0 {
+            Ok(message) => writeln!(w, "{message}"),
+            Err(e) => {
+                (self.on_failure)(e.into());
+                Err(e)
+            }
+        }
     }
 }
 
@@ -638,14 +833,41 @@ where
 
 use tracing_subscriber::fmt::MakeWriter;
 
-struct RedactMake<W>(W);
+/// A destination's queue of records. The queue drops what it has no room for
+/// instead of making the thread that logs wait.
+#[derive(Clone)]
+struct LogQueue(NonBlocking);
 
-struct RedactGuard<W: Write> {
+impl Write for LogQueue {
+    /// The queue's first dropped record is its failure; the records dropped
+    /// after it follow from the same one.
+    fn write(&mut self, record: &[u8]) -> io::Result<usize> {
+        let dropped = self.0.error_counter();
+        let intact = dropped.dropped_lines() == 0;
+        let queued = self.0.write(record)?;
+        if intact && dropped.dropped_lines() != 0 {
+            return Err(io::Error::other("a record was dropped from the log queue"));
+        }
+        Ok(queued)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+struct RedactMake<W> {
+    writer: W,
+    failure: fn(io::Error) -> LogFailure,
+    on_failure: OnFailure,
+}
+
+struct RedactGuard<'a, W: Write> {
+    make: &'a RedactMake<W>,
     inner: W,
     buf: Vec<u8>,
 }
 
-impl<W: Write> Write for RedactGuard<W> {
+impl<W: Write> Write for RedactGuard<'_, W> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         self.buf.extend_from_slice(b);
         Ok(b.len())
@@ -655,12 +877,14 @@ impl<W: Write> Write for RedactGuard<W> {
     }
 }
 
-impl<W: Write> Drop for RedactGuard<W> {
+impl<W: Write> Drop for RedactGuard<'_, W> {
     fn drop(&mut self) {
         if redact::contains_secret(&self.buf) {
             redact::censor(&mut self.buf);
         }
-        let _ = self.inner.write_all(&self.buf);
+        if let Err(e) = self.inner.write_all(&self.buf) {
+            (self.make.on_failure)((self.make.failure)(e));
+        }
     }
 }
 
@@ -668,10 +892,11 @@ impl<'a, W> MakeWriter<'a> for RedactMake<W>
 where
     W: Write + Clone + 'a,
 {
-    type Writer = RedactGuard<W>;
+    type Writer = RedactGuard<'a, W>;
     fn make_writer(&'a self) -> Self::Writer {
         RedactGuard {
-            inner: self.0.clone(),
+            make: self,
+            inner: self.writer.clone(),
             buf: Vec::new(),
         }
     }
@@ -685,7 +910,6 @@ where
 mod tests {
     use super::*;
     use parking_lot::Mutex as StdMutex;
-    use std::sync::Arc;
 
     #[derive(Clone)]
     struct VecSink(Arc<StdMutex<Vec<u8>>>);
@@ -702,7 +926,11 @@ mod tests {
     #[test]
     fn redact_make_writer_censors_before_forwarding() -> io::Result<()> {
         let sink = VecSink(Arc::new(StdMutex::new(Vec::new())));
-        let make = RedactMake(sink.clone());
+        let make = RedactMake {
+            writer: sink.clone(),
+            failure: LogFailure::File,
+            on_failure: Arc::new(|_| {}),
+        };
         {
             let mut w = make.make_writer();
             w.write_all(b"GET /Items?api_key=abc123secret&x=1\n")?;
@@ -723,7 +951,11 @@ mod tests {
     #[test]
     fn redact_make_writer_passes_clean_bytes() -> io::Result<()> {
         let sink = VecSink(Arc::new(StdMutex::new(Vec::new())));
-        let make = RedactMake(sink.clone());
+        let make = RedactMake {
+            writer: sink.clone(),
+            failure: LogFailure::File,
+            on_failure: Arc::new(|_| {}),
+        };
         {
             let mut w = make.make_writer();
             w.write_all(b"[mpv] hello\n")?;
@@ -784,28 +1016,6 @@ mod tests {
     }
 
     #[test]
-    fn filter_is_trace_detects_bare_and_target_directives() {
-        for directive in [
-            "trace",
-            "info,mpv=trace",
-            "debug,CEF=trace,mpv=warn",
-            "mpv=5",
-            "CEF[{field}]=trace",
-        ] {
-            assert!(
-                filter_is_trace(&EnvFilter::new(directive)),
-                "expected trace mode for {directive:?}"
-            );
-        }
-        for directive in ["info", "debug,mpv=warn", "warn,CEF=off"] {
-            assert!(
-                !filter_is_trace(&EnvFilter::new(directive)),
-                "unexpected trace mode for {directive:?}"
-            );
-        }
-    }
-
-    #[test]
     fn open_shifts_previous_run_into_backup_one() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("run.log");
@@ -853,6 +1063,7 @@ mod tests {
             .event_format(ConsoleFormat {
                 trace_mode: false,
                 color,
+                on_failure: Arc::new(|_| {}),
             })
             .with_writer({
                 let sink = sink.clone();
@@ -878,7 +1089,7 @@ mod tests {
     #[test]
     fn console_format_color_wraps_target() {
         let s = capture_console(true);
-        let (open, close) = ansi_for(&tracing::Level::ERROR);
+        let (open, close) = ansi_for(tracing::Level::ERROR);
         let expected_prefix = format!("{open}[mpv]{close} ");
         assert!(
             s.starts_with(&expected_prefix),
@@ -897,7 +1108,7 @@ mod tests {
         ];
         let mut seen = std::collections::HashSet::new();
         for l in palette {
-            let (open, _) = ansi_for(&l);
+            let (open, _) = ansi_for(l);
             assert!(open.starts_with("\x1b["), "missing ANSI escape: {open:?}");
             assert!(seen.insert(open), "duplicate color for {l:?}");
         }

@@ -5,27 +5,47 @@ use std::num::NonZeroU64;
 /// naming a generation it no longer owns.
 pub type Generation = NonZeroU64;
 
-/// Selection value meaning "nothing was chosen".
-pub const MENU_DISMISSED: c_int = -1;
+/// Names one command of the menu it belongs to.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct MenuItemId(c_int);
+
+impl MenuItemId {
+    #[must_use]
+    pub const fn new(id: c_int) -> Self {
+        Self(id)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> c_int {
+        self.0
+    }
+}
+
+/// How a menu ended.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MenuOutcome {
+    Chosen(MenuItemId),
+    Dismissed,
+}
 
 /// Resolves exactly once: through [`MenuSelection::resolve`], or with
-/// [`MENU_DISMISSED`] when dropped first.
+/// [`MenuOutcome::Dismissed`] when dropped first.
 pub struct MenuSelection {
-    resolve: Option<Box<dyn FnOnce(c_int) + Send>>,
+    resolve: Option<Box<dyn FnOnce(MenuOutcome) + Send>>,
 }
 
 impl MenuSelection {
-    pub fn new(f: impl FnOnce(c_int) + Send + 'static) -> MenuSelection {
-        MenuSelection {
+    pub fn new(f: impl FnOnce(MenuOutcome) + Send + 'static) -> Self {
+        Self {
             resolve: Some(Box::new(f)),
         }
     }
 
     /// Runs on the calling thread; never call it while holding a lock the
     /// callback can reach.
-    pub fn resolve(mut self, id: c_int) {
+    pub fn resolve(mut self, outcome: MenuOutcome) {
         if let Some(f) = self.resolve.take() {
-            f(id);
+            f(outcome);
         }
     }
 }
@@ -33,40 +53,45 @@ impl MenuSelection {
 impl Drop for MenuSelection {
     fn drop(&mut self) {
         if let Some(f) = self.resolve.take() {
-            f(MENU_DISMISSED);
+            f(MenuOutcome::Dismissed);
         }
     }
 }
 
 #[derive(Clone)]
-pub struct MenuItem {
-    pub id: c_int,
-    pub label: String,
-    pub enabled: bool,
-    pub separator: bool,
+pub enum MenuItem {
+    Separator,
+    Command {
+        id: MenuItemId,
+        label: String,
+        enabled: bool,
+    },
 }
 
-/// True when at least one item is enabled and not a separator.
+/// True when at least one command is enabled.
+#[must_use]
 pub fn menu_has_selectable(items: &[MenuItem]) -> bool {
-    items.iter().any(|i| i.enabled && !i.separator)
+    items
+        .iter()
+        .any(|item| matches!(item, MenuItem::Command { enabled: true, .. }))
 }
 
-/// `initial` when it names an enabled, non-separator item, else
-/// [`MENU_DISMISSED`].
-pub fn menu_initial_row(items: &[MenuItem], initial: c_int) -> c_int {
-    usize::try_from(initial)
-        .ok()
-        .and_then(|i| items.get(i))
-        .filter(|i| i.enabled && !i.separator)
-        .map_or(MENU_DISMISSED, |_| initial)
+/// The row of the enabled command `initial` names.
+#[must_use]
+pub fn menu_initial_row(items: &[MenuItem], initial: Option<MenuItemId>) -> Option<usize> {
+    let initial = initial?;
+    items.iter().position(
+        |item| matches!(item, MenuItem::Command { id, enabled: true, .. } if *id == initial),
+    )
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct MenuHandle(NonZeroU64);
 
 impl MenuHandle {
-    pub fn new(id: NonZeroU64) -> MenuHandle {
-        MenuHandle(id)
+    #[must_use]
+    pub const fn new(id: NonZeroU64) -> Self {
+        Self(id)
     }
 }
 
@@ -76,8 +101,8 @@ pub struct MenuRequest {
     pub basis: crate::geometry::WindowBasis,
     /// Desired logical width; `<= 0` is content-sized.
     pub width: c_int,
-    /// Row highlighted at open; `-1` for none.
-    pub initial: c_int,
+    /// The command highlighted at open.
+    pub initial: Option<MenuItemId>,
     pub on_selected: MenuSelection,
 }
 
@@ -92,11 +117,9 @@ pub enum MenuScript {
     SelectMenu,
 }
 
-pub fn menu_scripts(kind: MenuKind) -> &'static [MenuScript] {
-    let Some(lease) = crate::try_lease() else {
-        return &[];
-    };
-    match (lease.menu_delivery(kind), kind) {
+#[must_use]
+pub fn menu_scripts(platform: &dyn crate::Platform, kind: MenuKind) -> &'static [MenuScript] {
+    match (platform.menu_delivery(kind), kind) {
         (MenuDelivery::Page, MenuKind::Dropdown) => &[MenuScript::SelectMenu],
         _ => &[],
     }
@@ -142,18 +165,33 @@ pub enum MenuShutdownError {
     ThreadPanicked,
     #[error("the end request could not be delivered to the menu thread")]
     Undeliverable,
+    #[error("menu extent: {0}")]
+    Extent(#[from] crate::geometry::ExtentError),
+    #[error("the menu's pixels could not be allocated")]
+    Paint,
 }
 
 pub trait MenuHost: Send + Sync {
     fn warm(&self) {}
 
+    /// # Errors
+    /// Fails when the menu has nothing selectable, the menu engine is not
+    /// running, no window can raise it, or the window state it was requested
+    /// under has been replaced.
     fn open(&self, req: MenuRequest) -> Result<MenuHandle, MenuOpenError>;
 
+    /// # Errors
+    /// Fails when the end request cannot be delivered to the menu thread.
     fn hide(&self, _handle: MenuHandle) -> Result<(), MenuHideError> {
         Ok(())
     }
 
-    /// Resolves any pending selection with [`MENU_DISMISSED`].
+    /// Resolves any pending selection with [`MenuOutcome::Dismissed`].
+    ///
+    /// # Errors
+    /// Fails when the menu thread panicked, the end request cannot be
+    /// delivered to it, or a menu was closed because it could not be laid out
+    /// or painted.
     fn shutdown(&self) -> Result<(), MenuShutdownError> {
         Ok(())
     }
@@ -181,7 +219,7 @@ pub struct MenuPaint {
     pub basis: crate::geometry::WindowBasis,
 }
 
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct MenuMetrics {
     /// Physical pixels per logical pixel.
     pub scale: crate::geometry::Scale,
@@ -216,21 +254,20 @@ mod tests {
 
     use super::*;
 
-    fn item(id: c_int, enabled: bool, separator: bool) -> MenuItem {
-        MenuItem {
-            id,
+    fn item(id: c_int, enabled: bool) -> MenuItem {
+        MenuItem::Command {
+            id: MenuItemId::new(id),
             label: String::new(),
             enabled,
-            separator,
         }
     }
 
-    fn recorder() -> (Arc<Mutex<Vec<c_int>>>, MenuSelection) {
+    fn recorder() -> (Arc<Mutex<Vec<MenuOutcome>>>, MenuSelection) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let selection = MenuSelection::new(move |id| {
+        let selection = MenuSelection::new(move |outcome| {
             if let Ok(mut v) = sink.lock() {
-                v.push(id);
+                v.push(outcome);
             }
         });
         (seen, selection)
@@ -242,42 +279,33 @@ mod tests {
         drop(sel);
         assert_eq!(
             seen.lock().ok().map(|v| v.clone()),
-            Some(vec![MENU_DISMISSED])
+            Some(vec![MenuOutcome::Dismissed])
         );
     }
 
     #[test]
     fn a_resolved_selection_fires_once_with_its_id() {
         let (seen, sel) = recorder();
-        sel.resolve(7);
-        assert_eq!(seen.lock().ok().map(|v| v.clone()), Some(vec![7]));
+        let chosen = MenuOutcome::Chosen(MenuItemId::new(7));
+        sel.resolve(chosen);
+        assert_eq!(seen.lock().ok().map(|v| v.clone()), Some(vec![chosen]));
     }
 
     #[test]
     fn separators_and_disabled_items_are_not_selectable() {
         assert!(!menu_has_selectable(&[]));
-        assert!(!menu_has_selectable(&[
-            item(0, false, true),
-            item(1, false, false)
-        ]));
-        assert!(!menu_has_selectable(&[item(0, true, true)]));
-        assert!(menu_has_selectable(&[
-            item(0, false, true),
-            item(1, true, false)
-        ]));
+        assert!(!menu_has_selectable(&[MenuItem::Separator, item(1, false)]));
+        assert!(!menu_has_selectable(&[MenuItem::Separator]));
+        assert!(menu_has_selectable(&[MenuItem::Separator, item(1, true)]));
     }
 
     #[test]
     fn an_initial_row_survives_only_when_it_is_selectable() {
-        let items = [
-            item(10, true, false),
-            item(0, false, true),
-            item(20, false, false),
-        ];
-        assert_eq!(menu_initial_row(&items, 0), 0);
-        assert_eq!(menu_initial_row(&items, 1), MENU_DISMISSED);
-        assert_eq!(menu_initial_row(&items, 2), MENU_DISMISSED);
-        assert_eq!(menu_initial_row(&items, 3), MENU_DISMISSED);
-        assert_eq!(menu_initial_row(&items, MENU_DISMISSED), MENU_DISMISSED);
+        let items = [item(10, true), MenuItem::Separator, item(20, false)];
+        let initial_row = |id| menu_initial_row(&items, Some(MenuItemId::new(id)));
+        assert_eq!(initial_row(10), Some(0));
+        assert_eq!(initial_row(20), None);
+        assert_eq!(initial_row(30), None);
+        assert_eq!(menu_initial_row(&items, None), None);
     }
 }

@@ -8,7 +8,16 @@
 
 /// Launch the updater side-car for `zip_url`, then begin app shutdown. Windows
 /// only; a no-op elsewhere (this fork only ships a Windows build).
-pub(crate) fn apply_update(zip_url: &str, size: u64, version: &str) {
+pub fn apply_update(
+    zip_url: &str,
+    size: u64,
+    version: &str,
+    #[cfg_attr(
+        not(target_os = "windows"),
+        expect(unused_variables, reason = "only the Windows half exits the app")
+    )]
+    shutdown: &jfn_playback::Shutdown,
+) {
     #[cfg(target_os = "windows")]
     {
         match spawn_updater(zip_url, size, version) {
@@ -52,7 +61,7 @@ pub(crate) fn apply_update(zip_url: &str, size: u64, version: &str) {
                 // Best-effort graceful flush (settings save worker). Safe even
                 // if it blocks or hangs — the watchdog above already owns our
                 // death.
-                jfn_playback::shutdown::jfn_shutdown_initiate();
+                shutdown.request();
             }
             Err(e) => {
                 jfn_logging::log(

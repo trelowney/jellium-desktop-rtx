@@ -8,21 +8,19 @@ pub struct Version {
 }
 
 /// Short HEAD hash and dirty flag. `(None, false)` when there is no repo.
-pub fn git_info() -> (Option<String>, bool) {
-    let Ok(repo) = gix::discover(paths::repo_root()) else {
-        return (None, false);
-    };
-    let hash = repo
-        .head_id()
-        .ok()
-        .map(|id| id.to_hex_with_len(7).to_string());
-    let dirty = repo.is_dirty().unwrap_or(false);
-    (hash, dirty)
+pub fn git_info() -> Result<(Option<String>, bool)> {
+    let root = paths::repo_root()?;
+    if !root.join(".git").try_exists()? {
+        return Ok((None, false));
+    }
+    let repo = gix::discover(root)?;
+    let hash = repo.head_id()?.to_hex_with_len(7).to_string();
+    Ok((Some(hash), repo.is_dirty()?))
 }
 
 pub fn read() -> Result<Version> {
     let raw = env!("CARGO_PKG_VERSION").to_string();
-    let full = match (raw.contains('-'), git_info()) {
+    let full = match (raw.contains('-'), git_info()?) {
         (true, (Some(hash), dirty)) => {
             let suffix = if dirty { "-dirty" } else { "" };
             format!("{raw}+{hash}{suffix}")
@@ -33,7 +31,7 @@ pub fn read() -> Result<Version> {
 }
 
 pub fn cef_package_version() -> Result<String> {
-    let lock = paths::repo_root().join("src").join("Cargo.lock");
+    let lock = paths::repo_root()?.join("src").join("Cargo.lock");
     let lockfile =
         cargo_lock::Lockfile::load(&lock).with_context(|| format!("parse {}", lock.display()))?;
     lockfile

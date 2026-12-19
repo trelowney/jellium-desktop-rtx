@@ -44,13 +44,15 @@ pub trait MpvHost: Send + Sync {
         true
     }
 
-    fn ensure_host_window(&self) -> LocalBoxFuture<'_, ()> {
-        Box::pin(std::future::ready(()))
+    fn ensure_host_window(&self) -> LocalBoxFuture<'_, Result<(), crate::PlatformInitError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Native window ID mpv should embed into (its `wid` option), or `None`
-    /// when mpv creates its own window. Hosts that return `Some` must have
-    /// created the window in [`Self::ensure_host_window`], which runs first.
+    /// when mpv creates its own window. A returned ID is positive (`wid=0`
+    /// would embed into the desktop). Hosts that return `Some` must have
+    /// created the window in [`Self::prepare`] or
+    /// [`Self::ensure_host_window`], both of which run first.
     fn embed_wid(&self) -> Option<i64> {
         None
     }
@@ -59,9 +61,15 @@ pub trait MpvHost: Send + Sync {
     /// startup ends. A `VoWait::Event` turn may block in mpv; a `VoWait::Drain`
     /// turn returns promptly so native main-loop sources can run. Publish
     /// readiness before waking this wait. A backend returns only once the pump
-    /// has yielded Break.
-    fn run_vo_wait<'a>(&'a self, pump: &'a mut dyn VoPump) -> LocalBoxFuture<'a, ()> {
-        Box::pin(async move { while pump.turn(VoWait::Event).await.is_continue() {} })
+    /// has yielded Break, or fails when it cannot wait on mpv.
+    fn run_vo_wait<'a>(
+        &'a self,
+        pump: &'a mut dyn VoPump,
+    ) -> LocalBoxFuture<'a, Result<(), crate::PlatformInitError>> {
+        Box::pin(async move {
+            while pump.turn(VoWait::Event).await.is_continue() {}
+            Ok(())
+        })
     }
 
     /// The host window's logical content size, or `None` when mpv's
@@ -74,7 +82,7 @@ pub trait MpvHost: Send + Sync {
 }
 
 /// All-default host for backends where mpv needs nothing from the
-/// platform (macOS / Windows: mpv owns its window outright).
+/// platform (macOS: mpv owns its window outright).
 pub struct DefaultMpvHost;
 
 impl MpvHost for DefaultMpvHost {

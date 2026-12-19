@@ -5,18 +5,27 @@ use std::time::Instant;
 use iced_core::widget::Id;
 use iced_core::{Color, Element};
 use iced_widget::Widget as _;
+use jfn_config::CurrentSettings;
+use jfn_gpu_paint::DisplayRefresh;
+use jfn_paths::Directories;
+use jfn_platform_abi::{PlatformError, PlatformLease};
 
 use crate::connection::{Connection, Screen};
 
 use crate::shell::actor::Deadline;
 use crate::shell::connect::Connect;
+use crate::shell::lang::Strings;
 use crate::shell::settings_overlay::{Outcome as OverlayOutcome, SettingsOverlay, Tab};
 use crate::shell::theme::Theme;
 
 /// The shell overlay's modal views, bottom first. The top is drawn.
 pub struct Stack {
-    settings_factory: fn() -> crate::shell::settings::Settings,
+    platform: PlatformLease,
     metadata: crate::shell::metadata::ApplicationMetadata,
+    strings: Strings,
+    display: DisplayRefresh,
+    settings: CurrentSettings,
+    directories: Directories,
     views: Vec<View>,
 }
 
@@ -30,7 +39,7 @@ pub enum Identity {
 
 /// One modal view.
 pub enum View {
-    Connect(Connect),
+    Connect(Box<Connect>),
     SettingsOverlay(Box<SettingsOverlay>),
 }
 
@@ -57,28 +66,48 @@ pub enum Message {
 }
 
 impl Stack {
-    pub fn empty(
+    #[must_use]
+    pub const fn empty(
         metadata: crate::shell::metadata::ApplicationMetadata,
-        settings_factory: fn() -> crate::shell::settings::Settings,
-    ) -> Stack {
-        Stack {
-            settings_factory,
+        platform: PlatformLease,
+        strings: Strings,
+        display: DisplayRefresh,
+        settings: CurrentSettings,
+        directories: Directories,
+    ) -> Self {
+        Self {
+            platform,
             metadata,
+            strings,
+            display,
+            settings,
+            directories,
             views: Vec::new(),
         }
     }
 
-    pub fn occupied(&self) -> bool {
+    #[must_use]
+    pub const fn occupied(&self) -> bool {
         !self.views.is_empty()
     }
 
     #[cfg(test)]
-    pub(crate) fn testing_settings() -> Stack {
-        Stack {
-            settings_factory: crate::shell::settings::Settings::testing,
+    pub(crate) fn testing_settings(platform: PlatformLease) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
+        Self {
+            platform: platform.clone(),
+            strings: crate::shell::lang::strings_for("en"),
+            display: DisplayRefresh::default(),
+            settings: writer.current(),
+            directories,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::Settings,
+                platform,
             )))],
         }
     }
@@ -104,6 +133,7 @@ impl Stack {
         self.overlay_mut()
     }
 
+    #[must_use]
     pub fn active_settings_tab(&self) -> Option<Tab> {
         self.views.iter().find_map(|view| match view {
             View::SettingsOverlay(overlay) => Some(overlay.active()),
@@ -119,8 +149,11 @@ impl Stack {
             Transition::Escape => match self.top() {
                 Some(View::Connect(_)) => connection.cancel(),
                 Some(View::SettingsOverlay(_)) => {
-                    if let Some(View::SettingsOverlay(overlay)) = self.views.last_mut() {
-                        overlay.dismiss();
+                    if let Some(View::SettingsOverlay(overlay)) = self.views.last_mut()
+                        && let Err(error) = overlay.dismiss()
+                    {
+                        self.platform
+                            .failed(PlatformError::new("client settings", error));
                     }
                     self.views.pop();
                 }
@@ -135,12 +168,19 @@ impl Stack {
         if let Some(overlay) = self.overlay_mut() {
             overlay.select(tab);
         } else {
-            let overlay = SettingsOverlay::with_settings(
+            let opened = SettingsOverlay::new(
                 tab,
                 self.metadata.clone(),
-                (self.settings_factory)(),
+                self.platform.clone(),
+                self.settings.clone(),
+                self.directories.clone(),
             );
-            self.views.push(View::SettingsOverlay(Box::new(overlay)));
+            match opened {
+                Ok(overlay) => self.views.push(View::SettingsOverlay(Box::new(overlay))),
+                Err(error) => self
+                    .platform
+                    .failed(PlatformError::new("client settings", error)),
+            }
         }
     }
 
@@ -149,24 +189,27 @@ impl Stack {
     fn deliver(&mut self, message: Message, connection: &mut Connection) {
         match (self.views.last_mut(), message) {
             (Some(View::Connect(_)), Message::Connect(m)) => match m {
-                crate::shell::connect::Message::UrlEdited(url) => connection.edit_url(url),
+                crate::shell::connect::Message::UrlEdited(url) => connection.edit_address(url),
                 crate::shell::connect::Message::Submit => connection.connect(),
                 crate::shell::connect::Message::DismissFailure => connection.dismiss_failure(),
             },
             (Some(View::SettingsOverlay(overlay)), Message::SettingsOverlay(message)) => {
                 match overlay.update(message) {
-                    OverlayOutcome::None => {}
-                    OverlayOutcome::Dismiss => {
+                    Ok(OverlayOutcome::None) => {}
+                    Ok(OverlayOutcome::Dismiss) => {
                         self.views.pop();
                     }
-                    OverlayOutcome::ResetSavedServer => {
-                        connection.edit_url(String::new());
+                    Ok(OverlayOutcome::ResetSavedServer) => {
+                        connection.edit_address(String::new());
                         self.views.pop();
                     }
-                    OverlayOutcome::CheckForUpdates => {
+                    Ok(OverlayOutcome::CheckForUpdates) => {
                         self.views.pop();
-                        crate::app::web_check_for_updates();
+                        connection.check_for_updates();
                     }
+                    Err(error) => self
+                        .platform
+                        .failed(PlatformError::new("client settings", error)),
                 }
             }
             _ => {}
@@ -181,9 +224,18 @@ impl Stack {
             (Screen::Gone, Some(at)) => {
                 self.views.remove(at);
             }
-            (Screen::Gone, None) => {}
-            (_, Some(_)) => {}
-            (_, None) => self.views.insert(0, View::Connect(Connect::new())),
+            (Screen::Gone, None) | (_, Some(_)) => {}
+            (_, None) => {
+                let backend = self.platform.platform().display();
+                self.views.insert(
+                    0,
+                    View::Connect(Box::new(Connect::new(
+                        backend,
+                        self.strings,
+                        self.display.clone(),
+                    ))),
+                );
+            }
         }
     }
 
@@ -202,15 +254,16 @@ impl Stack {
 
     /// The top view's backdrop; transparent when the stack is empty, so
     /// jellyfin-web shows through everywhere no widget draws.
-    pub fn backdrop(&self, chrome: Color, screen: &Screen) -> Color {
+    pub fn backdrop(&self, screen: &Screen) -> Color {
         match self.top() {
-            Some(View::Connect(connect)) => connect.backdrop(chrome, screen),
+            Some(View::Connect(connect)) => connect.backdrop(screen),
             Some(View::SettingsOverlay(overlay)) => overlay.backdrop(),
             None => Color::TRANSPARENT,
         }
     }
 
     /// Every view's deadline, not just the top one's.
+    #[must_use]
     pub fn deadline(&self, screen: &Screen) -> Deadline {
         self.views
             .iter()
@@ -221,6 +274,7 @@ impl Stack {
     }
 
     /// The stable identity of the currently rendered top modal.
+    #[must_use]
     pub fn identity(&self) -> Option<Identity> {
         match self.top() {
             Some(View::Connect(_)) => Some(Identity::Connect),
@@ -230,6 +284,7 @@ impl Stack {
     }
 
     /// The focus target to use only when the top modal identity changes.
+    #[must_use]
     pub fn initial_focus(&self, screen: &Screen) -> Option<Id> {
         match self.top() {
             Some(View::Connect(connect)) => connect.focus_target(screen),
@@ -241,22 +296,32 @@ impl Stack {
 
 #[cfg(test)]
 mod tests {
+    use jfn_gpu_paint::DisplayRefresh;
+
     use super::{Identity, Message, Stack, Transition, View};
     impl Stack {
         fn transition(&mut self, transition: Transition) {
-            self.update(
-                transition,
-                &mut crate::connection::Connection::new(String::new()),
-            );
+            let mut connection =
+                crate::connection::Connection::new(String::new(), self.settings.clone());
+            self.update(transition, &mut connection);
         }
     }
     use crate::shell::settings_overlay::{Message as OverlayMessage, SettingsOverlay, Tab};
 
     #[test]
     fn each_opener_selects_its_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut stack = Stack::empty(
             crate::shell::metadata::ApplicationMetadata::testing(),
-            crate::shell::settings::Settings::testing,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+            crate::shell::lang::strings_for("en"),
+            DisplayRefresh::default(),
+            writer.current(),
+            directories.clone(),
         );
         stack.transition(Transition::OpenClientSettings);
         assert_eq!(stack.active_settings_tab(), Some(Tab::Settings));
@@ -264,7 +329,11 @@ mod tests {
 
         let mut stack = Stack::empty(
             crate::shell::metadata::ApplicationMetadata::testing(),
-            crate::shell::settings::Settings::testing,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+            crate::shell::lang::strings_for("en"),
+            DisplayRefresh::default(),
+            writer.current(),
+            directories,
         );
         stack.transition(Transition::OpenAbout);
         assert_eq!(stack.active_settings_tab(), Some(Tab::About));
@@ -273,11 +342,22 @@ mod tests {
 
     #[test]
     fn retargeting_keeps_the_owned_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut stack = Stack {
-            settings_factory: crate::shell::settings::Settings::testing,
+            platform: platform.clone(),
+            strings: crate::shell::lang::strings_for("en"),
+            display: DisplayRefresh::default(),
+            settings: writer.current(),
+            directories,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::Settings,
+                platform,
             )))],
         };
         stack
@@ -296,11 +376,22 @@ mod tests {
 
     #[test]
     fn escape_closes_the_single_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
         let mut stack = Stack {
-            settings_factory: crate::shell::settings::Settings::testing,
+            platform: platform.clone(),
+            strings: crate::shell::lang::strings_for("en"),
+            display: DisplayRefresh::default(),
+            settings: writer.current(),
+            directories,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
                 Tab::About,
+                platform,
             )))],
         };
         stack.transition(Transition::Escape);
@@ -310,11 +401,21 @@ mod tests {
     #[test]
     fn backdrop_and_x_dismiss_messages_close_the_single_overlay() {
         for tab in [Tab::Settings, Tab::About] {
+            let dir = tempfile::tempdir().unwrap();
+            let directories =
+                jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+            let settings = jfn_config::Settings::load(&directories).unwrap();
+            let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
+            let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
             let mut stack = Stack {
-                settings_factory: crate::shell::settings::Settings::testing,
+                platform: platform.clone(),
+                strings: crate::shell::lang::strings_for("en"),
+                display: DisplayRefresh::default(),
+                settings: writer.current(),
+                directories,
                 metadata: crate::shell::metadata::ApplicationMetadata::testing(),
                 views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
-                    tab,
+                    tab, platform,
                 )))],
             };
             stack.transition(Transition::Message(Message::SettingsOverlay(

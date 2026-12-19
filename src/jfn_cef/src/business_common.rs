@@ -1,87 +1,131 @@
-//! Shared helpers for the three `business_*` modules.
-//!
-//! Two groups, separated by the dividers below:
-//!   1. Generic CEF/Rust helpers — could lift into a `cef-rs-helpers` crate.
-//!   2. App-specific dispatch — Jellium Desktop config wiring.
+use jfn_config::CurrentSettings;
+use jfn_platform_abi::WindowDecorations;
 
-use std::ffi::CString;
-
-// --- generic Rust/C interop ------------------------------------------------
-
-/// Convert a JS-supplied string into a `CString` for FFI, logging + dropping
-/// on interior NUL. `label` names the IPC arm in the warn message so the
-/// log line is enough to locate the offending handler.
-///
-/// Avoids the prior `CString::new(x).unwrap_or_default()` pattern that
-/// silently handed `""` to downstream consumers (e.g. mpv).
-pub(crate) fn js_cstr_or_warn(label: &str, s: &str) -> Option<CString> {
-    match CString::new(s) {
-        Ok(c) => Some(c),
-        Err(_) => {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Warn,
-                &format!("{label}: interior NUL in JS string; dropping IPC"),
-            );
-            None
-        }
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum SettingValueError {
+    #[error("null value for setting key {section}.{key}")]
+    Null { section: String, key: String },
+    #[error("unknown setting key {section}.{key}")]
+    Unknown { section: String, key: String },
+    #[error("setting {section}.{key}: {source}")]
+    HardwareDecode {
+        section: String,
+        key: String,
+        source: jfn_config::UnknownHwdec,
+    },
+    #[error("{section}.{key} cannot be {value:?}")]
+    Decorations {
+        section: String,
+        key: String,
+        value: String,
+    },
+    #[error("setting {section}.{key}: {source}")]
+    Flag {
+        section: String,
+        key: String,
+        source: std::str::ParseBoolError,
+    },
+    #[error(transparent)]
+    DeviceName(#[from] jfn_config::DeviceNameError),
+    #[error(transparent)]
+    Save(#[from] jfn_config::SettingsError),
 }
-
-// --- app-specific dispatch -------------------------------------------------
 
 /// `setSettingValue` IPC dispatch. Superset of the keys the overlay and the
 /// main web UI send today — both UIs share this single source of truth so
 /// new keys land in one place.
-pub(crate) fn apply_setting_value(_section: &str, key: &str, value: Option<&str>) {
+pub fn apply_setting_value(
+    section: &str,
+    key: &str,
+    value: Option<&str>,
+    settings: &CurrentSettings,
+) -> Result<(), SettingValueError> {
     if key == "windowDecorations" {
-        jfn_config::set_window_decorations(value);
-        jfn_config::settings_save_async();
-        return;
+        let decorations = value
+            .map(|value| {
+                WindowDecorations::parse(value).ok_or_else(|| SettingValueError::Decorations {
+                    section: section.to_owned(),
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                })
+            })
+            .transpose()?;
+        return Ok(settings.change(|settings| settings.set_window_decorations(decorations))?);
     }
     let Some(value) = value else {
-        jfn_logging::log(
-            jfn_logging::Category::Cef,
-            jfn_logging::Level::Warn,
-            &format!("Null value for setting key: {_section}.{key}"),
-        );
-        return;
+        return Err(SettingValueError::Null {
+            section: section.to_owned(),
+            key: key.to_owned(),
+        });
     };
-    match key {
-        "hwdec" => match value.parse() {
-            Ok(hwdec) => jfn_config::set_hwdec(hwdec),
-            Err(e) => jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Warn,
-                &format!("Ignoring setting {_section}.{key}: {e}"),
-            ),
-        },
-        // Arrives as a decimal MiB string from the settings <select>; the
-        // config setter clamps, so a stale or hand-edited value can't escape
-        // the supported range.
-        "cacheSize" => jfn_config::set_cache_size_mb(
-            value
-                .parse::<i32>()
-                .unwrap_or(jfn_config::CACHE_SIZE_MB_DEFAULT),
-        ),
-        "rtxVsr" => jfn_config::set_rtx_vsr(value == "true"),
-        "rtxHdr" => jfn_config::set_rtx_hdr(value == "true"),
-        "audioPassthrough" => jfn_config::set_audio_passthrough(value),
-        "audioExclusive" => jfn_config::set_audio_exclusive(value == "true"),
-        "audioChannels" => jfn_config::set_audio_channels(value),
-        "transparentTitlebar" => jfn_config::set_transparent_titlebar(value == "true"),
-        "hideScrollbar" => jfn_config::set_hide_scrollbar(value == "true"),
-        "hwDirectPlayOnly" => jfn_config::set_hw_direct_play_only(value == "true"),
-        "logLevel" => jfn_config::set_log_level(value),
-        "forceTranscoding" => jfn_config::set_force_transcoding(value == "true"),
-        "deviceName" => {
-            jfn_config::set_device_name(value, &jfn_config::default_device_name());
+    let flag = || {
+        value
+            .parse::<bool>()
+            .map_err(|source| SettingValueError::Flag {
+                section: section.to_owned(),
+                key: key.to_owned(),
+                source,
+            })
+    };
+    let changed = match key {
+        "hwdec" => {
+            let hwdec = value
+                .parse()
+                .map_err(|source| SettingValueError::HardwareDecode {
+                    section: section.to_owned(),
+                    key: key.to_owned(),
+                    source,
+                })?;
+            settings.change(|settings| settings.set_hwdec(hwdec))
         }
-        _ => jfn_logging::log(
-            jfn_logging::Category::Cef,
-            jfn_logging::Level::Warn,
-            &format!("Unknown setting key: {_section}.{key}"),
-        ),
-    }
-    jfn_config::settings_save_async();
+        // Arrives as a decimal MiB string from the settings <select>; the
+        // setter clamps, so a stale or hand-edited value can't escape the
+        // supported range.
+        "cacheSize" => {
+            let mb = value.parse().unwrap_or(jfn_config::CACHE_SIZE_MB_DEFAULT);
+            settings.change(|settings| settings.set_cache_size_mb(mb))
+        }
+        "rtxVsr" => {
+            let on = flag()?;
+            settings.change(|settings| settings.set_rtx_vsr(on))
+        }
+        "rtxHdr" => {
+            let on = flag()?;
+            settings.change(|settings| settings.set_rtx_hdr(on))
+        }
+        "hwDirectPlayOnly" => {
+            let on = flag()?;
+            settings.change(|settings| settings.set_hw_direct_play_only(on))
+        }
+        "audioPassthrough" => settings.change(|settings| settings.set_audio_passthrough(value)),
+        "audioExclusive" => {
+            let exclusive = flag()?;
+            settings.change(|settings| settings.set_audio_exclusive(exclusive))
+        }
+        "audioChannels" => settings.change(|settings| settings.set_audio_channels(value)),
+        "transparentTitlebar" => {
+            let transparent = flag()?;
+            settings.change(|settings| settings.set_transparent_titlebar(transparent))
+        }
+        "hideScrollbar" => {
+            let hidden = flag()?;
+            settings.change(|settings| settings.set_hide_scrollbar(hidden))
+        }
+        "logLevel" => settings.change(|settings| settings.set_log_level(value)),
+        "forceTranscoding" => {
+            let forced = flag()?;
+            settings.change(|settings| settings.set_force_transcoding(forced))
+        }
+        "deviceName" => {
+            let platform_default = jfn_config::default_device_name()?;
+            settings.change(|settings| settings.set_device_name(value, &platform_default))
+        }
+        _ => {
+            return Err(SettingValueError::Unknown {
+                section: section.to_owned(),
+                key: key.to_owned(),
+            });
+        }
+    };
+    Ok(changed?)
 }

@@ -10,12 +10,14 @@
 //! look the user had before (mpv defaults or their own `mpv.conf`) is restored
 //! exactly once the plugin is absent or its custom styles are turned off.
 //!
-//! Only unstyled text subtitles (SRT, WebVTT, ...) are affected: mpv ignores
+//! Only unstyled text subtitles (SRT, `WebVTT`, ...) are affected: mpv ignores
 //! these properties for ASS subtitles, and the vertical position is only sent
 //! by the web layer while a plain-text track is selected.
 
 use parking_lot::Mutex;
-use std::ffi::CString;
+
+use crate::event::FIRE_AND_FORGET_REPLY;
+use crate::{Handle, Result};
 
 /// Every property [`properties`] can produce; the baseline snapshot covers
 /// exactly these.
@@ -41,8 +43,8 @@ const DEFAULT_ASPECT: f64 = 16.0 / 9.0;
 const MPV_SCALED_HEIGHT: f64 = 720.0;
 /// libass treats the font size as the font's full ascender-to-descender
 /// height, which is larger than the CSS em the browser sizes by. Typical
-/// subtitle fonts (Arial 1.12, DejaVu Sans 1.16, Segoe UI 1.33) sit around
-/// this; measured on DejaVu Sans, a size of 100 gives the 63 px cap height
+/// subtitle fonts (Arial 1.12, `DejaVu` Sans 1.16, Segoe UI 1.33) sit around
+/// this; measured on `DejaVu` Sans, a size of 100 gives the 63 px cap height
 /// that an 86 px CSS font has.
 const EM_TO_LIBASS_SIZE: f64 = 1.15;
 /// Jellyfin Enhanced anchors the subtitle bottom edge at a percentage of the
@@ -63,6 +65,7 @@ pub enum TextEffect {
 }
 
 impl TextEffect {
+    #[must_use]
     pub fn from_name(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
             "none" => Self::None,
@@ -192,6 +195,7 @@ fn font_size(vw: f64, aspect: f64) -> f64 {
 
 /// mpv property assignments for `style`. Pure so it can be unit-tested;
 /// [`apply`] does the I/O.
+#[must_use]
 pub fn properties(style: &SubtitleStyle) -> Vec<(&'static str, String)> {
     let size = font_size(style.size_vw, style.viewport_aspect);
 
@@ -253,33 +257,20 @@ pub fn properties(style: &SubtitleStyle) -> Vec<(&'static str, String)> {
 /// Property values from before the first override, restored by [`clear`].
 static BASELINE: Mutex<Option<Vec<(&'static str, String)>>> = Mutex::new(None);
 
-fn read_property(name: &str) -> Option<String> {
-    let name = CString::new(name).ok()?;
-    let p = unsafe { crate::api::jfn_mpv_get_property_string(name.as_ptr()) };
-    if p.is_null() {
-        return None;
-    }
-    let value = unsafe { std::ffi::CStr::from_ptr(p) }
-        .to_string_lossy()
-        .into_owned();
-    unsafe { crate::api::jfn_mpv_free_string(p) };
-    Some(value)
-}
-
-fn write_property(name: &str, value: &str) {
-    let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) else {
-        return;
-    };
-    unsafe { crate::api::jfn_mpv_set_property_string_async(name.as_ptr(), value.as_ptr()) };
+fn write_property(mpv: &Handle, name: &str, value: &str) -> Result<()> {
+    mpv.set_property_string_async(FIRE_AND_FORGET_REPLY, name, value)
 }
 
 /// Applies `style` on top of the baseline, snapshotting it first if needed.
-pub fn apply(style: &SubtitleStyle) {
+///
+/// # Errors
+/// The mpv error for the first property write mpv did not queue.
+pub fn apply(mpv: &Handle, style: &SubtitleStyle) -> Result<()> {
     let mut baseline = BASELINE.lock();
     if baseline.is_none() {
         let snapshot: Vec<_> = STYLE_PROPERTIES
             .iter()
-            .filter_map(|&name| read_property(name).map(|v| (name, v)))
+            .filter_map(|&name| mpv.get_property_string(name).ok().map(|v| (name, v)))
             .collect();
         if snapshot.len() != STYLE_PROPERTIES.len() {
             // Without a complete snapshot the user's own look could not be
@@ -287,7 +278,7 @@ pub fn apply(style: &SubtitleStyle) {
             tracing::warn!(
                 "subtitle style: could not read the current mpv subtitle style, not applying"
             );
-            return;
+            return Ok(());
         }
         *baseline = Some(snapshot);
     }
@@ -297,23 +288,30 @@ pub fn apply(style: &SubtitleStyle) {
     if let Some(b) = baseline.as_ref() {
         for (name, value) in b {
             if !props.iter().any(|(n, _)| n == name) {
-                write_property(name, value);
+                write_property(mpv, name, value)?;
             }
         }
     }
+    drop(baseline);
     for (name, value) in &props {
-        write_property(name, value);
+        write_property(mpv, name, value)?;
     }
+    Ok(())
 }
 
 /// Restores the look from before the first [`apply`]; no-op if nothing was
 /// overridden.
-pub fn clear() {
-    if let Some(baseline) = BASELINE.lock().take() {
-        for (name, value) in &baseline {
-            write_property(name, value);
+///
+/// # Errors
+/// The mpv error for the first property write mpv did not queue.
+pub fn clear(mpv: &Handle) -> Result<()> {
+    let baseline = BASELINE.lock().take();
+    if let Some(baseline) = &baseline {
+        for (name, value) in baseline {
+            write_property(mpv, name, value)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

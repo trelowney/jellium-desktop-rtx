@@ -2,7 +2,8 @@
 # Produces the custom mpv fork (with gpu-next/Vulkan support) as a Windows DLL
 #
 # Prerequisites: MSYS2 installed (https://www.msys2.org/)
-# Dependencies are installed automatically via pacman.
+# MSYS2 is updated and dependencies are installed automatically via pacman.
+# Existing mpv builds are reconfigured and rebuilt incrementally; -Force cleans first.
 
 param(
     [string]$MsysPath = "C:\msys64",
@@ -28,13 +29,7 @@ if ($Arch -eq "arm64") {
     $LibMachine = "X64"
 }
 
-# Check if already built
 $OutputLib = Join-Path $OutputDir "lib\mpv.lib"
-if ((Test-Path $OutputLib) -and -not $Force) {
-    Write-Host "mpv already built at $OutputDir" -ForegroundColor Green
-    Write-Host "Use -Force to rebuild"
-    exit 0
-}
 
 # Verify mpv submodule exists
 if (-not (Test-Path (Join-Path $MpvSourceDir "meson.build"))) {
@@ -62,7 +57,8 @@ if (-not (Test-Path $MsysBash)) {
     Write-Host "Initializing MSYS2..."
     $env:MSYSTEM = "MSYS"
     $env:CHERE_INVOKING = "1"
-    & $MsysBash -l -c "pacman-key --init && pacman -Syu --noconfirm"
+    & $MsysBash -l -c "pacman-key --init"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to initialize MSYS2 package keys" }
 
     if (-not (Test-Path $MsysBash)) {
         Write-Host "MSYS2 installation failed" -ForegroundColor Red
@@ -100,6 +96,31 @@ function Invoke-Msys2 {
     }
 }
 
+# A core update can terminate its MSYS2 process before the remaining packages
+# are upgraded. PowerShell survives that restart; finish in a fresh shell and
+# require success before installing dependencies. MSYS2 supports full upgrades
+# only: refreshing the database with -Sy alone would leave a partial upgrade.
+function Update-Msys2 {
+    Write-Host "Updating MSYS2 (core packages)..." -ForegroundColor Cyan
+    $env:MSYSTEM = $MsysEnv
+    $env:CHERE_INVOKING = "1"
+    # Named explicitly, the core packages go in without the "terminate other
+    # MSYS2 programs" warning that -Syu prints for them. What -Syu does next,
+    # ending the processes that still use the old runtime, happens here too.
+    Invoke-Msys2 "exec pacman -Sy" -Description "Refreshing MSYS2 package databases"
+    $Core = & $MsysBash -l -c "pacman -Qqu | grep -x -E 'bash|filesystem|mintty|msys2-runtime(-devel)?|pacman|pacman-mirrors'"
+    if ($Core) {
+        & $MsysBash -l -c "exec pacman -S --noconfirm $($Core -join ' ')"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "MSYS2 core update exited with $LASTEXITCODE; retrying in a fresh shell to complete it." -ForegroundColor Yellow
+        }
+        Get-Process | Where-Object { $_.Path -like "$MsysPath\usr\bin\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    Invoke-Msys2 "exec pacman -Syu --noconfirm" -Description "Completing MSYS2 update"
+}
+
+Update-Msys2
+
 # freetype <-> harfbuzz and libtiff <-> libwebp depend on each other, and
 # pacman warns about the cycle whenever it has to order both halves within one
 # transaction. So: first install everything freetype and libtiff depend on
@@ -125,6 +146,7 @@ pacman -S --needed --noconfirm \
     $PkgPrefix-meson \
     $PkgPrefix-pkgconf \
     $PkgPrefix-ffmpeg \
+    $PkgPrefix-curl \
     $PkgPrefix-libplacebo \
     $PkgPrefix-libass \
     $PkgPrefix-vulkan-headers \
@@ -164,11 +186,17 @@ if ($Force -and (Test-Path $MesonBuildDir)) {
     Remove-Item -Recurse -Force $MesonBuildDir
 }
 
-# Configure with meson
-if (-not (Test-Path (Join-Path $MesonBuildDir "build.ninja"))) {
-    Invoke-Msys2 @"
+# Reapply the current options even when mpv.lib already exists: an older build
+# may have Lua disabled. Clear dependency discovery after updating MSYS2 and
+# use its packages rather than retaining a previous custom pkg-config path.
+$Reconfigure = if (Test-Path (Join-Path $MesonBuildDir "meson-private\coredata.dat")) {
+    "--reconfigure --clearcache"
+} else {
+    ""
+}
+Invoke-Msys2 @"
 cd '$MsysMpvSource' && \
-meson setup build --default-library=shared \
+meson setup $Reconfigure build --default-library=shared --pkg-config-path= \
     -Dlibmpv=true \
     -Dcplayer=true \
     -Dlua=luajit \
@@ -180,9 +208,6 @@ meson setup build --default-library=shared \
     -Drubberband=disabled \
     -Dvapoursynth=disabled
 "@ -Description "Configuring mpv with meson"
-} else {
-    Write-Host "Meson already configured (use -Force to reconfigure)" -ForegroundColor Yellow
-}
 
 # Build
 Invoke-Msys2 "cd '$MsysMpvSource' && meson compile -C build" -Description "Building mpv"

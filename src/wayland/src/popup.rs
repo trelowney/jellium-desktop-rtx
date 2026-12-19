@@ -1,7 +1,7 @@
 use jfn_linux_util::menu::MenuInputEvent;
 use jfn_platform_abi::{
-    Generation, LogicalSize, MENU_DISMISSED, MenuClose, MenuHandle, MenuHost, MenuMetrics,
-    MenuOpenError, MenuPaint, MenuPlacement, MenuShutdownError, PopupSurface, WindowBasis,
+    Generation, LogicalSize, MenuClose, MenuHandle, MenuHost, MenuMetrics, MenuOpenError,
+    MenuOutcome, MenuPaint, MenuPlacement, MenuShutdownError, PopupSurface, WindowBasis,
 };
 
 use crate::popup_protocol::{PopupCommand, PopupParent};
@@ -10,7 +10,7 @@ use crate::runtime::WlRuntime;
 use smithay_client_toolkit::shell::{WaylandSurface, xdg::XdgSurface as _};
 use wayland_client::protocol::wl_surface::WlSurface;
 
-pub(crate) struct WlPopupSurface {
+pub struct WlPopupSurface {
     pub(crate) rt: &'static WlRuntime,
 }
 
@@ -67,13 +67,13 @@ fn send(rt: &WlRuntime, command: PopupCommand) {
     }
 }
 
-pub(crate) struct WlMenuHost {
+pub struct WlMenuHost {
     pub(crate) rt: &'static WlRuntime,
 }
 impl MenuHost for WlMenuHost {
     fn open(&self, request: jfn_platform_abi::MenuRequest) -> Result<MenuHandle, MenuOpenError> {
         let Some(menu) = self.rt.menu() else {
-            request.on_selected.resolve(MENU_DISMISSED);
+            request.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(MenuOpenError::EngineUnavailable);
         };
         menu.open_triggered(request, self.rt.seat().last_input_serial())
@@ -88,7 +88,7 @@ impl MenuHost for WlMenuHost {
 
 /// Content adapter. Protocol routing invokes the registered destination;
 /// only this adapter knows the destination contains a software menu.
-pub(crate) struct MenuInput {
+pub struct MenuInput {
     rt: &'static WlRuntime,
     generation: Generation,
     popup: std::sync::OnceLock<WlSurface>,

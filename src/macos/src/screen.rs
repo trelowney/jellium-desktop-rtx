@@ -10,8 +10,9 @@ pub struct ScreenIdentity {
 }
 
 impl ScreenIdentity {
-    pub fn parse(localized_name: &str, serial_number: DisplaySerialNumber) -> ScreenIdentity {
-        ScreenIdentity {
+    #[must_use]
+    pub fn parse(localized_name: &str, serial_number: DisplaySerialNumber) -> Self {
+        Self {
             name: without_ordinal(localized_name)
                 .unwrap_or(localized_name)
                 .to_owned(),
@@ -19,6 +20,7 @@ impl ScreenIdentity {
         }
     }
 
+    #[must_use]
     pub fn unique_name(&self) -> Option<ScreenName> {
         ScreenName::new(format!("{} ({})", self.name, self.serial_number.0))
     }

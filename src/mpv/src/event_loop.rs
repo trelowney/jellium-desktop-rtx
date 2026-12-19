@@ -10,19 +10,32 @@
 //! The loop exits when:
 //! - libmpv delivers `MPV_EVENT_SHUTDOWN` (forwarded to the consumer first), or
 //! - [`EventLoop::stop`] is called, or
+//! - an event cannot be decoded, or
 //! - the consumer drops the receiver (send error breaks the loop).
 
+use crate::api::WAIT_FOREVER;
 use crate::event::Event;
 use crate::handle::Handle;
+use crate::node::DecodeError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+#[derive(Debug, thiserror::Error)]
+pub enum EventLoopError {
+    #[error("mpv event: {0}")]
+    Decode(#[from] DecodeError),
+    #[error("the mpv event thread panicked")]
+    Panicked,
+}
+
+/// Dropping it leaves the thread running; [`EventLoop::stop`] ends it.
+#[must_use = "the drain thread ends only through `stop`"]
 pub struct EventLoop {
     handle: Arc<Handle>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: JoinHandle<Result<(), DecodeError>>,
 }
 
 impl EventLoop {
@@ -30,6 +43,9 @@ impl EventLoop {
     /// [`UnboundedReceiver`] for typed events. The wakeup callback on
     /// `handle` is left untouched — `mpv_wait_event(-1)` blocks until libmpv
     /// has something to deliver.
+    ///
+    /// # Errors
+    /// The I/O error from spawning the drain thread.
     pub fn spawn(handle: Arc<Handle>) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
         let (tx, rx) = unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -38,59 +54,51 @@ impl EventLoop {
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("jfn-mpv-events".into())
-                .spawn(move || drain(handle, stop, tx))?
+                .spawn(move || drain(&handle, &stop, &tx))?
         };
         Ok((
             Self {
                 handle,
                 stop,
-                thread: Some(thread),
+                thread,
             },
             rx,
         ))
     }
 
     /// Signal the loop to exit and wake `mpv_wait_event` so the next
-    /// iteration observes the flag. Joins the thread; an error is its panic.
-    pub fn stop(&mut self) -> thread::Result<()> {
-        let Some(thread) = self.thread.take() else {
-            return Ok(());
-        };
+    /// iteration observes the flag. Joins the thread.
+    ///
+    /// # Errors
+    /// What ended the drain thread early.
+    pub fn stop(self) -> Result<(), EventLoopError> {
         self.stop.store(true, Ordering::Release);
         self.handle.wakeup();
-        thread.join()
+        Ok(self
+            .thread
+            .join()
+            .map_err(|_panic| EventLoopError::Panicked)??)
     }
 }
 
-impl Drop for EventLoop {
-    fn drop(&mut self) {
-        if self.stop().is_err() {
-            tracing::error!(target: "mpv", "event thread panicked");
-        }
-    }
-}
-
-fn drain(handle: Arc<Handle>, stop: Arc<AtomicBool>, tx: UnboundedSender<Event>) {
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let event = handle.wait_event(-1.0);
-        match event {
+fn drain(
+    handle: &Handle,
+    stop: &AtomicBool,
+    tx: &UnboundedSender<Event>,
+) -> Result<(), DecodeError> {
+    while !stop.load(Ordering::Acquire) {
+        match handle.wait_event(WAIT_FOREVER)? {
             // Timeout sentinel; spurious wakeup (e.g. from `Handle::wakeup`).
-            Event::None => continue,
+            Event::None => {}
             // Log messages go straight to tracing; consumers never see them.
             Event::LogMessage(ref m) => crate::log::forward_to_tracing(m),
-            Event::Shutdown => {
-                // Forward shutdown so consumers can react, then exit.
-                let _ = tx.send(Event::Shutdown);
-                return;
-            }
-            other => {
-                if tx.send(other).is_err() {
-                    return;
+            event => {
+                let last = event == Event::Shutdown;
+                if tx.send(event).is_err() || last {
+                    return Ok(());
                 }
             }
         }
     }
+    Ok(())
 }

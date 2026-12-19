@@ -7,24 +7,26 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{NSObject, NSPoint, NSString};
 
-use jfn_platform_abi::MenuSelection;
+use jfn_platform_abi::{MenuItemId, MenuOutcome, MenuSelection};
 
 use crate::dispatch::post_to_main;
-use crate::init::{jfn_macos_get_input_view, jfn_macos_get_window};
+use crate::init::PlayerWindow;
 
-pub(crate) struct MenuEntry {
-    pub title: String,
-    pub tag: c_int,
-    pub enabled: bool,
-    pub separator: bool,
-    pub checked: bool,
+pub(crate) enum MenuEntry {
+    Separator,
+    Command {
+        id: MenuItemId,
+        title: String,
+        enabled: bool,
+        checked: bool,
+    },
 }
 
 pub(crate) struct MenuSpec {
     pub entries: Vec<MenuEntry>,
     pub x: c_int,
     pub y: c_int,
-    pub positioning_tag: Option<c_int>,
+    pub positioned_on: Option<MenuItemId>,
     pub min_width: Option<c_int>,
 }
 
@@ -33,10 +35,10 @@ struct SelectionCb {
 }
 
 impl SelectionCb {
-    fn fire(&self, id: c_int) {
+    fn fire(&self, outcome: MenuOutcome) {
         let cb = self.fired.lock().take();
         if let Some(cb) = cb {
-            cb.resolve(id);
+            cb.resolve(outcome);
         }
     }
 }
@@ -55,25 +57,27 @@ define_class!(
         #[unsafe(method(itemPicked:))]
         fn item_picked(&self, item: &AnyObject) {
             let tag: isize = unsafe { msg_send![item, tag] };
-            self.ivars().cb.fire(tag as c_int);
+            self.ivars()
+                .cb
+                .fire(MenuOutcome::Chosen(MenuItemId::new(tag as c_int)));
         }
     }
 );
 
-/// Owns the spec so it outlives the caller across the async hop to the main queue.
+/// Owns what the menu needs so it outlives the caller across the async hop to
+/// the main queue.
 struct MenuRun {
+    window: Arc<PlayerWindow>,
     cb: Arc<SelectionCb>,
     spec: MenuSpec,
 }
 
 unsafe fn show_menu_on_main(run: MenuRun) {
-    let window = jfn_macos_get_window();
-    let input_view = jfn_macos_get_input_view();
-    if window.is_null() || input_view.is_null() {
+    let (Some(_), Some(input_view)) = (run.window.ns_window(), run.window.input_view()) else {
         // Report cancel so callers don't hang waiting on a selection.
-        run.cb.fire(-1);
+        run.cb.fire(MenuOutcome::Dismissed);
         return;
-    }
+    };
 
     let menu_cls = objc2::class!(NSMenu);
     let menu: *mut AnyObject = unsafe { msg_send![menu_cls, alloc] };
@@ -91,12 +95,18 @@ unsafe fn show_menu_on_main(run: MenuRun) {
 
     let mut positioning_item: *mut AnyObject = std::ptr::null_mut();
     for entry in &run.spec.entries {
-        if entry.separator {
+        let MenuEntry::Command {
+            id,
+            title,
+            enabled,
+            checked,
+        } = entry
+        else {
             let sep: *mut AnyObject = unsafe { msg_send![item_cls, separatorItem] };
             let _: () = unsafe { msg_send![menu, addItem: sep] };
             continue;
-        }
-        let title = NSString::from_str(&entry.title);
+        };
+        let title = NSString::from_str(title);
         let item: *mut AnyObject = unsafe { msg_send![item_cls, alloc] };
         let item: *mut AnyObject = unsafe {
             msg_send![
@@ -106,15 +116,15 @@ unsafe fn show_menu_on_main(run: MenuRun) {
                 keyEquivalent: &*key_equiv,
             ]
         };
-        let _: () = unsafe { msg_send![item, setTag: entry.tag as isize] };
+        let _: () = unsafe { msg_send![item, setTag: id.get() as isize] };
         let _: () = unsafe { msg_send![item, setTarget: &*target] };
-        let _: () = unsafe { msg_send![item, setEnabled: entry.enabled] };
-        if entry.checked {
+        let _: () = unsafe { msg_send![item, setEnabled: *enabled] };
+        if *checked {
             // NSControlStateValueOn == 1
             let _: () = unsafe { msg_send![item, setState: 1isize] };
         }
         let _: () = unsafe { msg_send![menu, addItem: item] };
-        if run.spec.positioning_tag == Some(entry.tag) {
+        if run.spec.positioned_on == Some(*id) {
             positioning_item = item;
         }
     }
@@ -132,19 +142,23 @@ unsafe fn show_menu_on_main(run: MenuRun) {
             menu,
             popUpMenuPositioningItem: positioning_item,
             atLocation: location,
-            inView: input_view,
+            inView: &*input_view,
         ]
     };
 
     // Modal call; if no item was picked the target hasn't fired yet —
     // report cancel.
-    run.cb.fire(-1);
+    run.cb.fire(MenuOutcome::Dismissed);
     drop(target);
 }
 
-pub(crate) fn present_on_main(spec: MenuSpec, on_selected: Option<MenuSelection>) {
+pub(crate) fn present_on_main(
+    window: Arc<PlayerWindow>,
+    spec: MenuSpec,
+    on_selected: Option<MenuSelection>,
+) {
     let cb = Arc::new(SelectionCb {
         fired: Mutex::new(on_selected),
     });
-    post_to_main(move || unsafe { show_menu_on_main(MenuRun { cb, spec }) });
+    post_to_main(move || unsafe { show_menu_on_main(MenuRun { window, cb, spec }) });
 }

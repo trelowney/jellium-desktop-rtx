@@ -13,13 +13,11 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
 }
 
 pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
-    let src = crate::paths::repo_root()
+    let src = crate::paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if src.exists() {
-        xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
     Ok(())
 }
 
@@ -51,7 +49,7 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         &prefix.join("jellium-desktop-rtx-updater.exe"),
     )?;
     if args.cef_path.is_none() {
-        let cef = cef::discover(&args.external_cef)?;
+        let cef = cef::discover(args.external_cef.as_ref())?;
         xfs::copy_glob(&cef.dir, prefix, &["*.dll", "*.bin", "*.json"])?;
         xfs::copy_glob(&cef.dir, prefix, &["*.pak", "*.dat"])?;
         xfs::copy_dir_recursive(&cef.dir.join("locales"), &prefix.join("locales"))?;
@@ -60,12 +58,10 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         xfs::copy_glob(&dir.join("lib"), prefix, &["*.dll"])?;
     }
 
-    let scripts_src = crate::paths::repo_root()
+    let scripts_src = crate::paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if scripts_src.exists() {
-        xfs::copy_dir_recursive(&scripts_src, &prefix.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&scripts_src, &prefix.join("mpv").join("scripts"))?;
     Ok(prefix.to_path_buf())
 }

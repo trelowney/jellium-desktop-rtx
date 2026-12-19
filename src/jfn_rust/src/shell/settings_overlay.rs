@@ -4,6 +4,7 @@ use iced_core::widget::Id;
 use iced_core::widget::operation::scrollable::AbsoluteOffset;
 use iced_core::{Alignment, Color, Element, Length, Padding};
 use iced_widget::{Container, Widget as _, button, column, container, mouse_area, row, text};
+use jfn_platform_abi::PlatformLease;
 
 use crate::shell::about::About;
 use crate::shell::controls;
@@ -53,18 +54,35 @@ pub struct SettingsOverlay {
 }
 
 impl SettingsOverlay {
-    pub fn new(active: Tab, metadata: crate::shell::metadata::ApplicationMetadata) -> Self {
-        Self::with_settings(active, metadata, Settings::new())
-    }
-
-    pub(crate) fn with_settings(
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::DeviceNameError`] when this machine's own
+    /// name cannot be read.
+    pub fn new(
         active: Tab,
         metadata: crate::shell::metadata::ApplicationMetadata,
-        settings: Settings,
-    ) -> Self {
+        platform: PlatformLease,
+        current: jfn_config::CurrentSettings,
+        directories: jfn_paths::Directories,
+    ) -> Result<Self, jfn_config::DeviceNameError> {
+        Ok(Self {
+            settings: Settings::new(platform.clone(), current, directories)?,
+            about: About::new(metadata, platform),
+            active,
+            settings_focus: None,
+            settings_scroll: AbsoluteOffset::default(),
+            restore_settings: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing(active: Tab, platform: PlatformLease) -> Self {
         Self {
-            settings,
-            about: About::new(metadata),
+            settings: Settings::testing(platform.clone()),
+            about: About::new(
+                crate::shell::metadata::ApplicationMetadata::testing(),
+                platform,
+            ),
             active,
             settings_focus: None,
             settings_scroll: AbsoluteOffset::default(),
@@ -72,31 +90,17 @@ impl SettingsOverlay {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn testing(active: Tab) -> Self {
-        Self::testing_with_metadata(
-            active,
-            crate::shell::metadata::ApplicationMetadata::testing(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn testing_with_metadata(
-        active: Tab,
-        metadata: crate::shell::metadata::ApplicationMetadata,
-    ) -> Self {
-        Self::with_settings(active, metadata, Settings::testing())
-    }
-
-    pub fn active(&self) -> Tab {
+    #[must_use]
+    pub const fn active(&self) -> Tab {
         self.active
     }
 
-    pub fn settings(&self) -> &Settings {
+    #[must_use]
+    pub const fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    pub fn settings_mut(&mut self) -> &mut Settings {
+    pub const fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
     }
 
@@ -112,6 +116,7 @@ impl SettingsOverlay {
         }
     }
 
+    #[must_use]
     pub fn restoration(&self) -> Restoration {
         Restoration {
             focus: self.settings_focus.clone(),
@@ -126,20 +131,28 @@ impl SettingsOverlay {
         })
     }
 
-    pub fn dismiss(&mut self) -> Outcome {
-        let _ = self.settings.dismiss();
-        Outcome::Dismiss
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::SettingsError`] of a save that could not be
+    /// requested.
+    pub fn dismiss(&mut self) -> Result<Outcome, jfn_config::SettingsError> {
+        self.settings.dismiss()?;
+        Ok(Outcome::Dismiss)
     }
 
-    pub fn update(&mut self, message: Message) -> Outcome {
-        match message {
-            Message::Dismiss => self.dismiss(),
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::SettingsError`] of a save that could not be
+    /// requested.
+    pub fn update(&mut self, message: Message) -> Result<Outcome, jfn_config::SettingsError> {
+        Ok(match message {
+            Message::Dismiss => self.dismiss()?,
             Message::Swallow => Outcome::None,
             Message::Select(tab) => {
                 self.select(tab);
                 Outcome::None
             }
-            Message::Settings(message) => match self.settings.update(message) {
+            Message::Settings(message) => match self.settings.update(message)? {
                 settings::Outcome::None => Outcome::None,
                 settings::Outcome::Dismiss => Outcome::Dismiss,
                 settings::Outcome::ResetSavedServer => Outcome::ResetSavedServer,
@@ -149,10 +162,10 @@ impl SettingsOverlay {
                 Outcome::None
             }
             Message::About(crate::shell::about::Message::CheckForUpdates) => {
-                let _ = self.settings.dismiss();
+                self.settings.dismiss()?;
                 Outcome::CheckForUpdates
             }
-        }
+        })
     }
 
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
@@ -205,14 +218,15 @@ impl SettingsOverlay {
         .boxed()
     }
 
-    pub fn backdrop(&self) -> Color {
+    pub const fn backdrop(&self) -> Color {
         Color {
             a: 0.5,
             ..Color::BLACK
         }
     }
 
-    pub fn focus_target(&self) -> Option<Id> {
+    #[must_use]
+    pub const fn focus_target(&self) -> Option<Id> {
         match self.active {
             Tab::Settings => self.settings.focus_target(),
             Tab::About => Some(ABOUT_TAB_CONTROL),
@@ -229,7 +243,7 @@ fn card<'a, W>(body: W) -> Container<'a, W, Theme> {
         .class(theme::ContainerClass::Card)
 }
 
-fn tab_class(selected: bool) -> theme::ButtonClass {
+const fn tab_class(selected: bool) -> theme::ButtonClass {
     if selected {
         theme::ButtonClass::TabSelected
     } else {
@@ -276,7 +290,10 @@ mod tests {
 
     #[test]
     fn tab_switches_keep_the_owned_settings_and_request_exact_restoration() {
-        let mut overlay = SettingsOverlay::testing(Tab::Settings);
+        let mut overlay = SettingsOverlay::testing(
+            Tab::Settings,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+        );
         overlay.settings_mut().device_name = "  living   room  ".to_owned();
         overlay.settings_mut().audio_passthrough = " ac3,eac3 ".to_owned();
         let focus = Id::new("setting-focus");
@@ -303,11 +320,19 @@ mod tests {
     #[test]
     fn each_initial_tab_has_its_named_focus_target() {
         assert_eq!(
-            SettingsOverlay::testing(Tab::Settings).focus_target(),
+            SettingsOverlay::testing(
+                Tab::Settings,
+                crate::fake_platform::lease(crate::fake_platform::gpu())
+            )
+            .focus_target(),
             Some(settings::AUDIO_PASSTHROUGH_FIELD)
         );
         assert_eq!(
-            SettingsOverlay::testing(Tab::About).focus_target(),
+            SettingsOverlay::testing(
+                Tab::About,
+                crate::fake_platform::lease(crate::fake_platform::gpu())
+            )
+            .focus_target(),
             Some(ABOUT_TAB_CONTROL)
         );
     }
@@ -322,9 +347,12 @@ mod tests {
 
     #[test]
     fn backdrop_x_and_swallowed_card_have_the_required_outcomes() {
-        let mut overlay = SettingsOverlay::testing(Tab::Settings);
+        let mut overlay = SettingsOverlay::testing(
+            Tab::Settings,
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+        );
         assert_eq!(overlay.backdrop().a, 0.5);
-        assert_eq!(overlay.update(Message::Swallow), Outcome::None);
-        assert_eq!(overlay.update(Message::Dismiss), Outcome::Dismiss);
+        assert_eq!(overlay.update(Message::Swallow).unwrap(), Outcome::None);
+        assert_eq!(overlay.update(Message::Dismiss).unwrap(), Outcome::Dismiss);
     }
 }

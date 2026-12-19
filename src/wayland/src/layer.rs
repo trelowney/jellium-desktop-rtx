@@ -8,42 +8,41 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 use jfn_gpu_paint::WindowTarget;
 
+use smithay_client_toolkit::shm::slot::ActivateSlotError;
+
 use crate::wl_state::{Acked, Callbacks, DispatchState, FrameBuffer};
 
 /// Proof that the layer's surface was committed, minted at the commit.
-pub(crate) struct Committed(());
+pub struct Committed(());
 
 impl Committed {
-    pub(crate) fn issued() -> Committed {
-        Committed(())
+    pub(crate) const fn issued() -> Self {
+        Self(())
     }
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum PresentError {
+pub enum PresentError {
     #[error("gpu paint failed: {0}")]
     Gpu(#[from] jfn_gpu_paint::PresentFailed),
-    #[error("shm buffer allocation failed")]
-    ShmAlloc,
-    #[error("dmabuf buffer creation failed")]
-    DmabufCreate,
-}
-
-impl PresentError {
-    /// Only a lost surface degrades. Every other GPU failure names what its
-    /// producer still owes — a deferred frame is presented again, a failed
-    /// shared import has no CPU fallback to degrade to — and the backend stays
-    /// put.
-    pub(crate) fn is_degrading(&self) -> bool {
-        matches!(
-            self,
-            PresentError::Gpu(jfn_gpu_paint::PresentFailed::Lost(_))
-        )
-    }
+    #[error("the layer has no wl_surface to present to")]
+    NoTarget,
+    #[error("the frame is not of the layer's paint tier")]
+    WrongBackend,
+    #[error(transparent)]
+    ShmDraw(#[from] crate::wl_state::DrawError),
+    #[error("shm buffer attach: {0}")]
+    Attach(#[from] ActivateSlotError),
+    #[error("a shared frame arrived, but the compositor has no zwp_linux_dmabuf_v1")]
+    NoDmabuf,
+    #[error("a shared frame arrived without a plane")]
+    NoPlane,
+    #[error("dmabuf identity: {0}")]
+    DmabufIdentity(#[source] nix::Error),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) struct ViewportState {
+pub struct ViewportState {
     pub(crate) lw: i32,
     pub(crate) lh: i32,
     pub(crate) pw: i32,
@@ -57,7 +56,7 @@ impl ViewportState {
     /// [`LayerSurface::set_viewport`] sends neither for a non-positive axis,
     /// and `wl_ops::accepts` refuses every frame until the first publish, so
     /// nothing is presented against it.
-    pub(crate) const UNPUBLISHED: ViewportState = ViewportState {
+    pub(crate) const UNPUBLISHED: Self = Self {
         lw: 0,
         lh: 0,
         pw: 0,
@@ -65,14 +64,14 @@ impl ViewportState {
     };
 }
 
-pub(crate) struct LayerSurface {
+pub struct LayerSurface {
     conn: Connection,
     surface: WlSurface,
     viewport: WpViewport,
 }
 
 impl LayerSurface {
-    pub(crate) fn new(conn: Connection, surface: WlSurface, viewport: WpViewport) -> Self {
+    pub(crate) const fn new(conn: Connection, surface: WlSurface, viewport: WpViewport) -> Self {
         Self {
             conn,
             surface,
@@ -80,10 +79,13 @@ impl LayerSurface {
         }
     }
 
-    pub(crate) fn window_target(&self) -> Option<WindowTarget> {
-        let display = NonNull::new(self.conn.backend().display_ptr().cast::<c_void>())?;
-        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>())?;
-        Some(WindowTarget::Wayland { display, surface })
+    pub(crate) fn window_target(&self) -> Result<WindowTarget, PresentError> {
+        let display = NonNull::new(self.conn.backend().display_ptr().cast::<c_void>());
+        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>());
+        display
+            .zip(surface)
+            .map(|(display, surface)| WindowTarget::Wayland { display, surface })
+            .ok_or(PresentError::NoTarget)
     }
 
     pub(crate) fn attach_none(&self) {
@@ -100,11 +102,12 @@ impl LayerSurface {
         }
     }
 
-    pub(crate) fn present(&self, frame: FrameCommit<'_>) {
+    pub(crate) fn present(&self, frame: &FrameCommit<'_>) -> Result<(), ActivateSlotError> {
         self.set_viewport(frame.src_w, frame.src_h, frame.dst_w, frame.dst_h);
-        frame.buf.attach_to(&self.surface);
+        frame.buf.attach_to(&self.surface)?;
         self.surface.damage_buffer(0, 0, frame.buf_w, frame.buf_h);
         self.surface.commit();
+        Ok(())
     }
 
     pub(crate) fn commit(&self) {
@@ -123,22 +126,18 @@ impl LayerSurface {
         if carries_buffer {
             // Requested before the commit: a `wl_surface.frame` applies to the
             // commit that follows it.
-            let acked = callbacks.arm(&self.surface.frame(qh, ()));
+            let acked = callbacks.arm(|| self.surface.frame(qh, ()));
             self.surface.commit();
             return acked;
         }
         self.surface.commit();
         // An emptied surface is never painted again, so it has no frame
         // callback; the display round-trip is what tells us the commit landed.
-        callbacks.arm(&self.conn.display().sync(qh, ()))
-    }
-
-    pub(crate) fn flush(&self) {
-        let _ = self.conn.flush();
+        callbacks.arm(|| self.conn.display().sync(qh, ()))
     }
 }
 
-pub(crate) struct FrameCommit<'a> {
+pub struct FrameCommit<'a> {
     buf: FrameBuffer<'a>,
     buf_w: i32,
     buf_h: i32,
@@ -172,25 +171,31 @@ impl<'a> FrameCommit<'a> {
     }
 }
 
-pub(crate) struct SurfaceRef {
+pub struct SurfaceRef {
     surface: WlSurface,
     viewport: WpViewport,
 }
 
 impl SurfaceRef {
-    pub(crate) fn new(surface: WlSurface, viewport: WpViewport) -> Self {
+    pub(crate) const fn new(surface: WlSurface, viewport: WpViewport) -> Self {
         Self { surface, viewport }
     }
 
-    pub(crate) fn as_arg(&self) -> &WlSurface {
+    pub(crate) const fn as_arg(&self) -> &WlSurface {
         &self.surface
     }
 
-    pub(crate) fn window_target(&self) -> Option<WindowTarget> {
-        let backend = self.surface.backend().upgrade()?;
-        let display = NonNull::new(backend.display_ptr().cast::<c_void>())?;
-        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>())?;
-        Some(WindowTarget::Wayland { display, surface })
+    pub(crate) fn window_target(&self) -> Result<WindowTarget, PresentError> {
+        let display = self
+            .surface
+            .backend()
+            .upgrade()
+            .and_then(|backend| NonNull::new(backend.display_ptr().cast::<c_void>()));
+        let surface = NonNull::new(self.surface.id().as_ptr().cast::<c_void>());
+        display
+            .zip(surface)
+            .map(|(display, surface)| WindowTarget::Wayland { display, surface })
+            .ok_or(PresentError::NoTarget)
     }
 
     pub(crate) fn set_destination(&self, w: i32, h: i32) {

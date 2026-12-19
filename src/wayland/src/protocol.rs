@@ -13,7 +13,7 @@ use smithay_client_toolkit::seat::keyboard::KeyEvent;
 use wayland_client::{Proxy, backend::ObjectId, protocol::wl_surface::WlSurface};
 
 #[derive(Clone, Debug)]
-pub(crate) struct SurfacePoint {
+pub struct SurfacePoint {
     surface: WlSurface,
     x: f64,
     y: f64,
@@ -28,7 +28,7 @@ impl SurfacePoint {
         }
     }
 
-    pub(crate) fn surface(&self) -> &WlSurface {
+    pub(crate) const fn surface(&self) -> &WlSurface {
         &self.surface
     }
 
@@ -52,7 +52,7 @@ impl SurfacePoint {
     }
 }
 
-pub(crate) trait InputTarget: Send + Sync {
+pub trait InputTarget: Send + Sync {
     fn registered(&self, _surface: &WlSurface) {}
     fn configured(&self, _size: jfn_platform_abi::LogicalSize) {}
     fn dismissed(&self) {}
@@ -90,7 +90,7 @@ struct Destination {
 }
 
 #[derive(Default)]
-pub(crate) struct SeatInput {
+pub struct SeatInput {
     destinations: HashMap<ObjectId, Destination>,
     keyboard: Option<ObjectId>,
     buttons: HashMap<u32, Option<ObjectId>>,
@@ -185,7 +185,7 @@ impl SeatInput {
         }
     }
 
-    /// xdg_popup owner-events dismissal. Returns roles to destroy, topmost
+    /// `xdg_popup` owner-events dismissal. Returns roles to destroy, topmost
     /// first. This is a relationship between protocol objects, not UI types.
     pub(crate) fn outside_press(&self, surface: &WlSurface) -> Vec<Generation> {
         self.grabs
@@ -292,7 +292,7 @@ impl SeatInput {
         }
     }
 
-    /// wl_touch.cancel, or the touch capability going away: every live point
+    /// `wl_touch.cancel`, or the touch capability going away: every live point
     /// is cancelled at its owner.
     pub(crate) fn cancel_touch(&mut self, modifiers: u32) {
         let ids: Vec<_> = self.touches.keys().copied().collect();

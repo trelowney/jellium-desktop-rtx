@@ -1,17 +1,18 @@
+use std::convert::Infallible;
 use std::fmt::Debug;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use interprocess::local_socket::tokio::prelude::*;
 use interprocess::local_socket::tokio::{Listener as SocketListener, Stream as SocketStream};
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name as SocketName, ToFsName};
+use jfn_paths::Directories;
 use jfn_platform_abi::Instance;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR,
@@ -24,12 +25,15 @@ pub struct Name {
 }
 
 impl Name {
-    pub fn for_instance(instance: &Instance) -> io::Result<Self> {
+    /// # Errors
+    /// Fails when the listener path cannot be resolved.
+    pub fn for_instance(directories: &Directories, instance: &Instance) -> io::Result<Self> {
         Ok(Self {
-            path: jfn_paths::instance_listener_path(instance.id())?,
+            path: directories.instance_listener_path(instance.id())?,
         })
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -44,8 +48,11 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub async fn connect(instance: &Instance) -> io::Result<Self> {
-        let name = Name::for_instance(instance)?;
+    /// # Errors
+    /// Fails when the listener path cannot be resolved or no listener accepts
+    /// the connection.
+    pub async fn connect(directories: &Directories, instance: &Instance) -> io::Result<Self> {
+        let name = Name::for_instance(directories, instance)?;
         let stream = SocketStream::connect(name.to_socket()?).await?;
         Ok(Self::wrap(stream))
     }
@@ -56,6 +63,8 @@ impl Stream {
         }
     }
 
+    /// # Errors
+    /// Fails when `msg` cannot be serialized or the write fails.
     pub async fn send<M: Serialize>(&mut self, msg: &M) -> io::Result<()> {
         let mut bytes =
             serde_json::to_vec(msg).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
@@ -65,6 +74,8 @@ impl Stream {
         stream.flush().await
     }
 
+    /// # Errors
+    /// Fails when the read fails or the line is not a valid `M`.
     pub async fn recv<M: DeserializeOwned>(&mut self) -> io::Result<Option<M>> {
         let mut line = String::new();
         if self.inner.read_line(&mut line).await? == 0 {
@@ -84,17 +95,21 @@ pub enum Start {
 }
 
 pub struct Listener {
-    shutdown: Arc<Notify>,
-    accept: Option<JoinHandle<()>>,
+    listening: oneshot::Sender<Infallible>,
+    accept: JoinHandle<io::Result<()>>,
 }
 
 impl Listener {
-    pub async fn try_start<Req, Resp>(instance: &Instance, handle: fn(&Req) -> Resp) -> Start
+    pub async fn try_start<Req, Resp>(
+        directories: &Directories,
+        instance: &Instance,
+        handle: fn(&Req) -> Resp,
+    ) -> Start
     where
         Req: DeserializeOwned + Debug + Send + 'static,
         Resp: Serialize + Send + Sync + 'static,
     {
-        match Name::for_instance(instance) {
+        match Name::for_instance(directories, instance) {
             Ok(name) => Self::create(&name, handle).await,
             Err(e) => Start::Failed(e),
         }
@@ -147,29 +162,21 @@ impl Listener {
         Req: DeserializeOwned + Debug + Send + 'static,
         Resp: Serialize + Send + Sync + 'static,
     {
-        let shutdown = Arc::new(Notify::new());
-        let accept = tokio::spawn(accept_loop(listener, handle, shutdown.clone()));
-        Start::Started(Listener {
-            shutdown,
-            accept: Some(accept),
-        })
+        let (listening, closed) = oneshot::channel();
+        let accept = tokio::spawn(async move {
+            accept_loop(listener, handle, closed)
+                .await
+                .inspect_err(|error| tracing::error!("instance listener: {error}"))
+        });
+        Start::Started(Self { listening, accept })
     }
 
-    pub async fn shutdown(mut self) {
-        self.shutdown.notify_waiters();
-        if let Some(accept) = self.accept.take() {
-            accept.abort();
-            let _ = accept.await;
-        }
-    }
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.shutdown.notify_waiters();
-        if let Some(accept) = self.accept.take() {
-            accept.abort();
-        }
+    /// # Errors
+    /// Fails with what ended the listener early: a peer that could not be
+    /// accepted, read from or answered.
+    pub async fn shutdown(self) -> io::Result<()> {
+        drop(self.listening);
+        self.accept.await.map_err(io::Error::other)?
     }
 }
 
@@ -219,50 +226,37 @@ fn is_win32_error(e: &io::Error, code: WIN32_ERROR) -> bool {
 async fn accept_loop<Req, Resp>(
     listener: SocketListener,
     handle: fn(&Req) -> Resp,
-    shutdown: Arc<Notify>,
-) where
-    Req: DeserializeOwned + Debug + Send + 'static,
-    Resp: Serialize + Send + Sync + 'static,
-{
-    loop {
-        let conn = tokio::select! {
-            () = shutdown.notified() => break,
-            accepted = listener.accept() => match accepted {
-                Ok(conn) => conn,
-                Err(e) => {
-                    tracing::warn!("accept: {e}");
-                    continue;
-                }
-            },
-        };
-        tokio::spawn(serve(Stream::wrap(conn), handle, shutdown.clone()));
-    }
-}
-
-async fn serve<Req, Resp>(mut stream: Stream, handle: fn(&Req) -> Resp, shutdown: Arc<Notify>)
+    mut closed: oneshot::Receiver<Infallible>,
+) -> io::Result<()>
 where
     Req: DeserializeOwned + Debug + Send + 'static,
     Resp: Serialize + Send + Sync + 'static,
 {
+    let mut peers = JoinSet::new();
     loop {
-        let received = tokio::select! {
-            () = shutdown.notified() => break,
-            received = stream.recv::<Req>() => received,
-        };
-        match received {
-            Ok(Some(req)) => {
-                tracing::debug!("received {req:?}");
-                let resp = handle(&req);
-                if let Err(e) = stream.send(&resp).await {
-                    tracing::warn!("send response: {e}");
-                    break;
-                }
+        tokio::select! {
+            _ = &mut closed => return Ok(()),
+            accepted = listener.accept() => {
+                peers.spawn(serve(Stream::wrap(accepted?), handle));
             }
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!("recv: {e}");
-                break;
+            Some(served) = peers.join_next() => {
+                // One client that broke off says nothing about the next.
+                if let Err(error) = served.map_err(io::Error::other).flatten() {
+                    tracing::warn!("instance request: {error}");
+                }
             }
         }
     }
+}
+
+async fn serve<Req, Resp>(mut stream: Stream, handle: fn(&Req) -> Resp) -> io::Result<()>
+where
+    Req: DeserializeOwned + Debug + Send + 'static,
+    Resp: Serialize + Send + Sync + 'static,
+{
+    while let Some(req) = stream.recv::<Req>().await? {
+        tracing::debug!("received {req:?}");
+        stream.send(&handle(&req)).await?;
+    }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-//! The about panel, ported from the former `web/about.js`.
+//! The about panel.
 
 use std::path::{Path, PathBuf};
 
@@ -6,6 +6,7 @@ use iced_core::text::{IntoFragment, Wrapping};
 use iced_core::widget::Id;
 use iced_core::{Alignment, Element, Length, Padding};
 use iced_widget::{Text, Widget as _, button, column, container, image, row, text};
+use jfn_platform_abi::PlatformLease;
 
 use crate::shell::controls;
 use crate::shell::theme::{self, Theme};
@@ -29,23 +30,33 @@ pub enum Message {
 
 pub struct About {
     metadata: crate::shell::metadata::ApplicationMetadata,
+    platform: PlatformLease,
 }
 
 impl About {
     /// Rows: app version, CEF version, config directory, current log file.
     /// The two path rows are absolute and clickable.
-    pub fn new(metadata: crate::shell::metadata::ApplicationMetadata) -> About {
-        About { metadata }
+    #[must_use]
+    pub const fn new(
+        metadata: crate::shell::metadata::ApplicationMetadata,
+        platform: PlatformLease,
+    ) -> Self {
+        Self { metadata, platform }
     }
 
+    #[must_use]
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let mut rows = column![
-            self.row(VERSION_LABEL, &self.metadata.app_version, None),
-            self.row(CEF_LABEL, &self.metadata.cef_version.to_string(), None),
+            Self::row(VERSION_LABEL, &self.metadata.app_version, None),
+            Self::row(CEF_LABEL, &self.metadata.cef_version, None),
         ]
         .spacing(8);
         for (label, id, path) in self.path_actions() {
-            rows = rows.push(self.row(label, &path.to_string_lossy(), Some((id, path.clone()))));
+            rows = rows.push(Self::row(
+                label,
+                &path.to_string_lossy(),
+                Some((id, path.clone())),
+            ));
         }
         rows = rows.push(
             container(controls::action(
@@ -77,7 +88,6 @@ impl About {
     }
 
     fn row<'a>(
-        &self,
         label: &'a str,
         value: &str,
         action: Option<(Id, PathBuf)>,
@@ -102,8 +112,8 @@ impl About {
 
     /// Opens the row's path through `Platform::open_path`.
     pub fn open(&self, path: &Path) {
-        if let Some(lease) = jfn_platform_abi::try_lease() {
-            lease.platform().open_path(path);
+        if let Err(error) = self.platform.platform().open_path(path) {
+            self.platform.failed(error);
         }
     }
 }
@@ -143,10 +153,13 @@ mod tests {
     use super::*;
 
     fn about(log_file: Option<PathBuf>) -> About {
-        About::new(crate::shell::metadata::ApplicationMetadata {
-            log_file,
-            ..crate::shell::metadata::ApplicationMetadata::testing()
-        })
+        About::new(
+            crate::shell::metadata::ApplicationMetadata {
+                log_file,
+                ..crate::shell::metadata::ApplicationMetadata::testing()
+            },
+            crate::fake_platform::lease(crate::fake_platform::gpu()),
+        )
     }
 
     #[test]

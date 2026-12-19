@@ -22,7 +22,7 @@ use iced_core::widget::Id;
 use iced_core::widget::operation::Focusable;
 use iced_core::widget::{self, Widget};
 use iced_core::{
-    Background, Border, Color, Event, Font, Length, Padding, Pixels, Point, Rectangle, Shell, Size,
+    Background, Border, Color, Event, Length, Padding, Pixels, Point, Rectangle, Shell, Size,
     Vector, alignment, clipboard, mouse, renderer, window,
 };
 
@@ -94,7 +94,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State {
+        Self {
             editor: TextEditor::with_text(""),
             focus: editor::State::new(),
             placeholder: Plain::default(),
@@ -111,32 +111,38 @@ impl Default for State {
 
 impl State {
     /// The value; the placeholder is not part of it.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.editor.is_empty()
     }
 
     /// The selected text; `None` when the selection is empty.
+    #[must_use]
     pub fn selection(&self) -> Option<String> {
         self.editor.copy()
     }
 
     /// An undo step was recorded and not yet taken back.
-    pub fn can_undo(&self) -> bool {
+    #[must_use]
+    pub const fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
 
     /// An undo step was taken back and not yet put back.
-    pub fn can_redo(&self) -> bool {
+    #[must_use]
+    pub const fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
 
+    #[must_use]
     pub fn is_focused(&self) -> bool {
         self.focus.is_focused()
     }
 
     /// Bumped by every change that altered the selected text, a selection
     /// replaced by an identical one included, the empty selection included.
-    pub fn selection_generation(&self) -> u64 {
+    #[must_use]
+    pub const fn selection_generation(&self) -> u64 {
         self.selection_generation
     }
 
@@ -164,11 +170,13 @@ impl State {
     }
 
     /// The editor's origin within the widget's layout bounds.
-    pub fn origin(&self) -> Vector {
+    #[must_use]
+    pub const fn origin(&self) -> Vector {
         self.origin
     }
 
     /// The caret, in the coordinates of the editor's origin.
+    #[must_use]
     pub fn caret(&self) -> Point {
         match self.editor.selection() {
             Some(editor::Selection::Caret(position)) => position,
@@ -182,6 +190,7 @@ impl State {
     }
 
     /// The selection's rectangles, in the coordinates of the editor's origin.
+    #[must_use]
     pub fn selection_bounds(&self) -> Vec<Rectangle> {
         match self.editor.selection() {
             Some(editor::Selection::Range(ranges)) => ranges.to_vec(),
@@ -260,7 +269,7 @@ impl State {
         let Some(step) = self.undo.pop() else {
             return;
         };
-        let displaced = self.restore(step);
+        let displaced = self.restore(&step);
         self.redo.push(displaced);
     }
 
@@ -268,12 +277,12 @@ impl State {
         let Some(step) = self.redo.pop() else {
             return;
         };
-        let displaced = self.restore(step);
+        let displaced = self.restore(&step);
         self.undo.push(displaced);
     }
 
     /// Puts `step` into the editor and returns the state it displaced.
-    fn restore(&mut self, step: Step) -> Step {
+    fn restore(&mut self, step: &Step) -> Step {
         let displaced = Step {
             text: self.editor.text(),
             cursor: self.editor.cursor(),
@@ -342,6 +351,7 @@ pub fn binding<Message>(backend: DisplayBackend, key_press: KeyPress) -> Option<
 
 /// A shell field. Every text field the shell overlay draws is one of these.
 pub struct Field<'a, Message> {
+    backend: DisplayBackend,
     id: Id,
     placeholder: &'a str,
     value: &'a str,
@@ -354,8 +364,15 @@ pub struct Field<'a, Message> {
 }
 
 /// Every shell field carries an [`Id`]; there is no unnamed one.
-pub fn field<'a, Message>(id: Id, placeholder: &'a str, value: &'a str) -> Field<'a, Message> {
+#[must_use]
+pub fn field<'a, Message>(
+    backend: DisplayBackend,
+    id: Id,
+    placeholder: &'a str,
+    value: &'a str,
+) -> Field<'a, Message> {
     Field {
+        backend,
         id,
         placeholder,
         value,
@@ -369,43 +386,45 @@ pub fn field<'a, Message>(id: Id, placeholder: &'a str, value: &'a str) -> Field
 }
 
 impl<'a, Message: Clone + 'a> Field<'a, Message> {
-    pub fn on_input(mut self, on_input: impl Fn(String) -> Message + 'a) -> Field<'a, Message> {
+    #[must_use]
+    pub fn on_input(mut self, on_input: impl Fn(String) -> Message + 'a) -> Self {
         self.on_input = Some(Box::new(on_input));
         self
     }
 
-    pub fn on_submit(mut self, message: Message) -> Field<'a, Message> {
+    #[must_use]
+    pub fn on_submit(mut self, message: Message) -> Self {
         self.on_submit = Some(message);
         self
     }
 
     /// Publishes `message` after this field loses keyboard focus.
-    pub fn on_unfocus(mut self, message: Message) -> Field<'a, Message> {
+    #[must_use]
+    pub fn on_unfocus(mut self, message: Message) -> Self {
         self.on_unfocus = Some(message);
         self
     }
 
-    pub fn padding(mut self, padding: Padding) -> Field<'a, Message> {
+    #[must_use]
+    pub const fn padding(mut self, padding: Padding) -> Self {
         self.padding = padding;
         self
     }
 
-    pub fn size(mut self, size: impl Into<Pixels>) -> Field<'a, Message> {
+    #[must_use]
+    pub fn size(mut self, size: impl Into<Pixels>) -> Self {
         self.size = Some(size.into());
         self
     }
 
-    pub fn width(mut self, width: Length) -> Field<'a, Message> {
+    #[must_use]
+    pub const fn width(mut self, width: Length) -> Self {
         self.width = width;
         self
     }
 
     fn text_size(&self, renderer: &Renderer) -> Pixels {
         self.size.unwrap_or_else(|| renderer.text_size())
-    }
-
-    fn font(&self, renderer: &Renderer) -> Font {
-        renderer.font()
     }
 
     /// The text the placeholder is drawn from, laid out to `bounds`.
@@ -415,7 +434,7 @@ impl<'a, Message: Clone + 'a> Field<'a, Message> {
             bounds,
             size: self.text_size(renderer),
             line_height: LineHeight::default(),
-            font: self.font(renderer),
+            font: renderer.font(),
             align_x: text::Alignment::Default,
             align_y: alignment::Vertical::Top,
             shaping: text::Shaping::Advanced,
@@ -548,7 +567,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Field<'_, Message> {
         state.adopt(self.value);
         state.editor.update(
             text_bounds,
-            self.font(renderer),
+            renderer.font(),
             text_size,
             LineHeight::default(),
             Wrapping::None,
@@ -578,10 +597,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Field<'_, Message> {
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        let Some(lease) = jfn_platform_abi::try_lease() else {
-            return;
-        };
-        let backend = lease.platform().display();
+        let backend = self.backend;
         let state = tree.state.downcast_mut::<State>();
         state.bounds = layout.bounds();
         if state.take_operation_unfocus() {
@@ -694,6 +710,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Field<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced_core::Font;
     use iced_core::keyboard::key::{Code, Named, NativeCode, Physical};
     use iced_core::keyboard::{Key, Modifiers};
     use iced_core::text::editor::Motion;
@@ -754,7 +771,7 @@ mod tests {
     }
 
     fn operation_unfocus_messages() -> Vec<Message> {
-        let field = field(Id::unique(), "", "")
+        let field = field(DisplayBackend::Wayland, Id::unique(), "", "")
             .on_input(Message::Input)
             .on_unfocus(Message::Unfocus);
         let mut state = State::default();
@@ -792,7 +809,7 @@ mod tests {
         layout_empty(&mut state);
 
         assert_eq!(state.caret(), Point::ORIGIN);
-        assert!(state.selection_bounds().is_empty());
+        assert_eq!(state.selection_bounds(), [] as [iced_core::Rectangle; 0]);
         assert_eq!(state.selection(), None);
     }
 
@@ -806,9 +823,9 @@ mod tests {
         let snapshot = Snapshot::of(Id::unique(), bounds, &state);
 
         assert!(snapshot.focused);
-        assert!(snapshot.empty);
+        assert_eq!(snapshot.edit.text, jfn_input::FieldText::Empty);
         assert_eq!(snapshot.caret, bounds.position());
-        assert!(snapshot.selection_bounds.is_empty());
+        assert_eq!(snapshot.selection_bounds, [] as [iced_core::Rectangle; 0]);
     }
 
     #[test]

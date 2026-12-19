@@ -1,14 +1,13 @@
 //! Per-user filesystem locations.
 //!
-//! - Linux: XDG Base Directory (config/cache/state) with `$HOME` fallback.
+//! - Linux: XDG Base Directory (config/cache/state).
 //! - macOS: `~/.config` for config (matches existing installs), `~/Library`
 //!   for cache/logs.
 //! - Windows: `%APPDATA%` for config, `%LOCALAPPDATA%` for cache/logs.
 //!
-//! Each directory getter creates the directory (and parents) if missing
-//! before returning.
+//! Every directory is looked up through [`Directories`], which creates it (and
+//! its parents) if missing before returning it.
 
-use parking_lot::{Mutex, MutexGuard};
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -21,57 +20,38 @@ use std::path::{Path, PathBuf};
 // Old pre-rename dir was "jellyfin-desktop-rtx"; migrated on first run.
 const APP_DIR_NAME: &str = "jellium-desktop-rtx";
 const LOG_FILE_NAME: &str = "jellium-desktop.log";
+const DEFAULT_LOG_TO_FILE: bool = cfg!(not(target_os = "linux"));
 
-struct Overrides {
-    config_dir: Option<PathBuf>,
-    cache_dir: Option<PathBuf>,
+/// The directories this process keeps its files in: the ones the command line
+/// names, and the user's own for the rest.
+#[derive(Clone, Debug)]
+pub struct Directories {
+    config: Option<PathBuf>,
+    cache: Option<PathBuf>,
 }
 
-static OVERRIDES: Mutex<Overrides> = Mutex::new(Overrides {
-    config_dir: None,
-    cache_dir: None,
-});
+struct NoDirectory;
 
-fn overrides() -> MutexGuard<'static, Overrides> {
-    OVERRIDES.lock()
-}
-
-pub fn set_config_dir_override(path: PathBuf) {
-    overrides().config_dir = Some(path);
-}
-
-pub fn set_cache_dir_override(path: PathBuf) {
-    overrides().cache_dir = Some(path);
-}
-
-fn config_override() -> Option<PathBuf> {
-    overrides().config_dir.clone()
-}
-
-fn cache_override() -> Option<PathBuf> {
-    overrides().cache_dir.clone()
-}
-
-#[cfg(not(windows))]
-fn env_or(var: &str, fallback: &str) -> String {
-    match std::env::var(var) {
-        Ok(v) if !v.is_empty() => v,
-        _ => fallback.to_string(),
+impl From<NoDirectory> for io::Error {
+    fn from(_: NoDirectory) -> Self {
+        Self::new(
+            io::ErrorKind::NotFound,
+            "the user has no home directory to keep files in",
+        )
     }
 }
 
-#[cfg(not(windows))]
-fn home() -> String {
-    env_or("HOME", "/tmp")
+fn ensure(path: PathBuf) -> io::Result<PathBuf> {
+    fs::create_dir_all(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("create {}: {e}", path.display())))?;
+    Ok(path)
 }
 
-fn ensure(path: PathBuf) -> PathBuf {
-    let _ = fs::create_dir_all(&path);
-    path
-}
-
+/// # Errors
+/// Fails when the temporary file cannot be created, written, synced or
+/// renamed over `path`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -80,8 +60,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// `Ok(false)` means another process won the race and created `path` first.
+///
+/// # Errors
+/// Fails when the temporary file cannot be created, written or synced, or
+/// the rename fails for any reason other than `path` already existing.
 pub fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -92,77 +76,144 @@ pub fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
-pub fn config_dir() -> PathBuf {
-    if let Some(path) = config_override() {
-        return ensure(path);
+impl Directories {
+    /// `config` and `cache` are the directories the command line names; `None`
+    /// leaves the user's own.
+    #[must_use]
+    pub const fn new(config: Option<PathBuf>, cache: Option<PathBuf>) -> Self {
+        Self { config, cache }
     }
-    ensure(imp::config_base().join(APP_DIR_NAME))
+
+    /// # Errors
+    /// Fails when the user has no home directory or the directory cannot be
+    /// created.
+    pub fn config_dir(&self) -> io::Result<PathBuf> {
+        match &self.config {
+            Some(config) => ensure(config.clone()),
+            None => ensure(imp::config_base()?.join(APP_DIR_NAME)),
+        }
+    }
+
+    /// One-time settings migration from a prior install into this build's data
+    /// dir ([`APP_DIR_NAME`]).
+    ///
+    /// On first run there are no settings yet; copy `settings.json` and device
+    /// `instance.json` from the first prior install that has them, in priority
+    /// order:
+    ///   1. `jellyfin-desktop-rtx` — this fork's own pre-rename dir (keeps the
+    ///      RTX keys and the existing server login),
+    ///   2. `jellium-desktop` — upstream's current dir,
+    ///   3. `jellyfin-desktop` — upstream's pre-rename dir.
+    ///
+    /// So the user keeps their login and preferences instead of reconfiguring.
+    /// No-op when our settings already exist, when a config override is set, or
+    /// when there's nothing to copy.
+    ///
+    /// # Errors
+    /// Fails when the user has no home directory, the config directory cannot be
+    /// created, or a file that should be taken over cannot be copied.
+    pub fn migrate_legacy_config(&self) -> io::Result<()> {
+        // A custom config override opts out — only the default location migrates.
+        if self.config.is_some() {
+            return Ok(());
+        }
+        let dst = self.config_dir()?;
+        migrate_from(&imp::config_base()?, &dst)
+    }
+
+    /// # Errors
+    /// Fails when the user has no home directory or the directory cannot be
+    /// created.
+    pub fn cache_dir(&self) -> io::Result<PathBuf> {
+        match &self.cache {
+            Some(cache) => ensure(cache.clone()),
+            None => ensure(imp::cache_base()?.join(APP_DIR_NAME)),
+        }
+    }
+
+    /// # Errors
+    /// Fails when the user has no home directory or the directory cannot be
+    /// created.
+    pub fn log_dir(&self) -> io::Result<PathBuf> {
+        ensure(imp::log_dir_path()?)
+    }
+
+    /// # Errors
+    /// Fails when [`Self::config_dir`] fails or the directory cannot be created.
+    pub fn mpv_home(&self) -> io::Result<PathBuf> {
+        ensure(self.config_dir()?.join("mpv"))
+    }
+
+    /// # Errors
+    /// Fails when the directory `XDG_RUNTIME_DIR` names cannot be created, or it
+    /// is unset and the `/tmp` directory that stands in for it cannot be created
+    /// or is not a private directory owned by this user.
+    #[cfg(unix)]
+    pub fn runtime_dir(&self) -> io::Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return ensure(PathBuf::from(dir));
+        }
+        private_dir(PathBuf::from(format!(
+            "/tmp/{APP_DIR_NAME}-{}",
+            nix::unistd::getuid()
+        )))
+    }
+
+    /// # Errors
+    /// On Unix, fails when [`Self::runtime_dir`] fails.
+    pub fn instance_listener_path(&self, id: impl std::fmt::Display) -> io::Result<PathBuf> {
+        #[cfg(unix)]
+        {
+            Ok(self.runtime_dir()?.join(format!("{APP_DIR_NAME}-{id}")))
+        }
+        #[cfg(windows)]
+        {
+            Ok(PathBuf::from(format!(r"\\.\pipe\{APP_DIR_NAME}-{id}")))
+        }
+    }
+
+    /// # Errors
+    /// Fails when [`Self::log_dir`] fails.
+    pub fn log_path(&self) -> io::Result<PathBuf> {
+        Ok(self.log_dir()?.join(LOG_FILE_NAME))
+    }
+
+    /// Where logs go when no log file was requested explicitly. Linux: `None` —
+    /// stderr/journalctl is the norm. macOS/Windows: GUI processes have no
+    /// user-visible stderr, so default to the platform log file.
+    ///
+    /// # Errors
+    /// Fails when [`Self::log_path`] fails.
+    pub fn default_log_file(&self) -> io::Result<Option<PathBuf>> {
+        DEFAULT_LOG_TO_FILE.then(|| self.log_path()).transpose()
+    }
 }
 
-pub fn cache_dir() -> PathBuf {
-    if let Some(path) = cache_override() {
-        return ensure(path);
-    }
-    ensure(imp::cache_base().join(APP_DIR_NAME))
-}
+const LEGACY_DIR_NAMES: [&str; 3] = [
+    "jellyfin-desktop-rtx",
+    "jellium-desktop",
+    "jellyfin-desktop",
+];
 
-/// One-time settings migration from a prior install into this build's data dir
-/// ([`APP_DIR_NAME`]). On first run we have no settings yet; copy `settings.json`
-/// and device `instance.json` from the first prior install that has them, in
-/// priority order:
-///   1. `jellyfin-desktop-rtx` — this fork's own pre-rename dir (keeps the RTX
-///      keys and the existing server login),
-///   2. `jellium-desktop` — upstream's current dir,
-///   3. `jellyfin-desktop` — upstream's pre-rename dir.
-///
-/// So the user keeps their login and preferences instead of reconfiguring.
-/// No-op when our settings already exist, when a config override is set, or when
-/// there's nothing to copy.
-pub fn migrate_legacy_config() {
-    // A custom config override opts out — only the default location migrates.
-    if config_override().is_some() {
-        return;
-    }
-    let dst = config_dir();
-    let legacy_names = ["jellyfin-desktop-rtx", "jellium-desktop", "jellyfin-desktop"];
+fn migrate_from(base: &Path, dst: &Path) -> io::Result<()> {
     for name in ["settings.json", "instance.json"] {
-        let dstf = dst.join(name);
-        if dstf.exists() {
+        let to = dst.join(name);
+        if to.exists() {
             continue;
         }
-        for legacy_name in legacy_names {
-            let legacy = imp::config_base().join(legacy_name);
-            if legacy == dst {
-                continue;
-            }
-            let srcf = legacy.join(name);
-            if srcf.exists() {
-                let _ = fs::copy(&srcf, &dstf);
-                break;
-            }
+        let legacy = LEGACY_DIR_NAMES
+            .iter()
+            .map(|dir| base.join(dir))
+            .filter(|dir| dir != dst)
+            .map(|dir| dir.join(name))
+            .find(|file| file.exists());
+        if let Some(from) = legacy {
+            fs::copy(&from, &to)?;
         }
     }
-}
-
-pub fn log_dir() -> PathBuf {
-    ensure(imp::log_dir_path())
-}
-
-pub fn mpv_home() -> PathBuf {
-    ensure(config_dir().join("mpv"))
-}
-
-#[cfg(unix)]
-pub fn runtime_dir() -> io::Result<PathBuf> {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return Ok(ensure(PathBuf::from(dir)));
-    }
-    private_dir(PathBuf::from(format!(
-        "/tmp/{APP_DIR_NAME}-{}",
-        nix::unistd::getuid()
-    )))
+    Ok(())
 }
 
 /// `/tmp` is world-writable and the name is predictable, so a squatter can
@@ -188,29 +239,36 @@ fn private_dir(path: PathBuf) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub fn instance_listener_path(id: impl std::fmt::Display) -> io::Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        Ok(runtime_dir()?.join(format!("{APP_DIR_NAME}-{id}")))
-    }
-    #[cfg(windows)]
-    {
-        Ok(PathBuf::from(format!(r"\\.\pipe\{APP_DIR_NAME}-{id}")))
-    }
-}
-
-pub fn log_path() -> PathBuf {
-    log_dir().join(LOG_FILE_NAME)
-}
-
-/// Where logs go when no log file was requested explicitly. Linux: `None` —
-/// stderr/journalctl is the norm. macOS/Windows: GUI processes have no
-/// user-visible stderr, so default to the platform log file.
-pub fn default_log_file() -> Option<PathBuf> {
-    imp::DEFAULT_LOG_TO_FILE.then(log_path)
-}
-
 #[cfg_attr(target_os = "linux", path = "imp_linux.rs")]
 #[cfg_attr(target_os = "macos", path = "imp_macos.rs")]
 #[cfg_attr(windows, path = "imp_windows.rs")]
 mod imp;
+
+#[cfg(test)]
+mod tests {
+    use super::{APP_DIR_NAME, migrate_from};
+    use std::fs;
+
+    #[test]
+    fn migration_prefers_the_old_fork_and_never_overwrites() -> std::io::Result<()> {
+        let base = tempfile::tempdir()?;
+        let put = |dir: &str, name: &str, text: &str| {
+            fs::create_dir_all(base.path().join(dir))?;
+            fs::write(base.path().join(dir).join(name), text)
+        };
+        put("jellyfin-desktop-rtx", "settings.json", "fork")?;
+        put("jellium-desktop", "settings.json", "upstream")?;
+        put("jellium-desktop", "instance.json", "id")?;
+        let dst = base.path().join(APP_DIR_NAME);
+        fs::create_dir_all(&dst)?;
+
+        migrate_from(base.path(), &dst)?;
+        assert_eq!(fs::read_to_string(dst.join("settings.json"))?, "fork");
+        assert_eq!(fs::read_to_string(dst.join("instance.json"))?, "id");
+
+        put("jellyfin-desktop-rtx", "settings.json", "changed")?;
+        migrate_from(base.path(), &dst)?;
+        assert_eq!(fs::read_to_string(dst.join("settings.json"))?, "fork");
+        Ok(())
+    }
+}

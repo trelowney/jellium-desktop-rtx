@@ -4,7 +4,7 @@
 // shows honestly instead of the "auto" the old HTML settings pretended. With
 // RTX enabled the boot code forces `d3d11va` regardless; with it off, `auto`
 // is the sane default for a client whose users play 4K HEVC.
-pub const HWDEC_DEFAULT: &str = "auto";
+const HWDEC_DEFAULT: &str = "auto";
 
 #[expect(
     dead_code,
@@ -23,7 +23,8 @@ const CURRENT_OS: TargetOs = TargetOs::Windows;
 #[cfg(target_os = "macos")]
 const CURRENT_OS: TargetOs = TargetOs::Macos;
 
-pub fn hwdec_options() -> &'static [&'static str] {
+#[must_use]
+pub const fn hwdec_options() -> &'static [&'static str] {
     match CURRENT_OS {
         TargetOs::Linux => &["auto", "no", "vaapi", "nvdec", "vulkan"],
         TargetOs::Windows => &["auto", "no", "d3d11va", "nvdec", "vulkan"],
@@ -37,14 +38,15 @@ pub struct Hwdec(&'static str);
 
 impl Hwdec {
     /// The mpv `hwdec` option value.
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         self.0
     }
 }
 
 impl Default for Hwdec {
     fn default() -> Self {
-        Hwdec(HWDEC_DEFAULT)
+        Self(HWDEC_DEFAULT)
     }
 }
 
@@ -56,9 +58,6 @@ impl serde::Serialize for Hwdec {
 
 impl<'de> serde::Deserialize<'de> for Hwdec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Owned, not borrowed: settings.json is read through `lenient`,
-        // which hands over an owned `serde_json::Value`, and a borrowed
-        // `&str` cannot come out of one, so every saved mode was dropped.
         let value = String::deserialize(deserializer)?;
         value.parse().map_err(serde::de::Error::custom)
     }
@@ -77,7 +76,7 @@ impl std::str::FromStr for Hwdec {
         hwdec_options()
             .iter()
             .find(|option| **option == value)
-            .map(|option| Hwdec(option))
+            .map(|option| Self(option))
             .ok_or_else(|| UnknownHwdec {
                 value: value.to_owned(),
             })
@@ -98,10 +97,9 @@ mod tests {
         assert_eq!(HWDEC_DEFAULT.parse::<Hwdec>().ok(), Some(Hwdec::default()));
     }
 
-    /// mpv's documented `--hwdec` default: "no: always use software decoding
-    /// (default)". The settings view shows this value for an unset setting.
+    /// The settings view shows this value for an unset setting.
     #[test]
-    fn default_is_mpv_software_decoding() {
+    fn default_is_auto() {
         assert_eq!(Hwdec::default().as_str(), "auto");
     }
 
@@ -119,17 +117,17 @@ mod tests {
         );
     }
 
-    /// settings.json is read through `lenient` (an owned `serde_json::Value`),
-    /// so a saved mode must survive that path and garbage must still be ignored.
     #[test]
     fn saved_mode_survives_settings_load() {
-        let load = |json: &str| {
-            serde_json::from_str::<crate::SettingsFile>(json)
-                .expect("valid json")
-                .hwdec
-                .map(Hwdec::as_str)
-        };
-        assert_eq!(load(r#"{"hwdec":"auto"}"#), Some("auto"));
-        assert_eq!(load(r#"{"hwdec":"garbage"}"#), None);
+        let settings =
+            serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"auto"}"#).expect("valid json");
+        assert_eq!(settings.hwdec.map(Hwdec::as_str), Some("auto"));
+    }
+
+    #[test]
+    fn an_unknown_saved_mode_is_ignored() {
+        let settings = serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"garbage"}"#)
+            .expect("the rest of the file loads");
+        assert_eq!(settings.hwdec, None);
     }
 }

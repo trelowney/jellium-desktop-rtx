@@ -1,45 +1,38 @@
-//! Windows input — Win32 child window owning all keyboard/mouse for CEF.
+//! Windows input: the host window's keyboard, mouse and focus messages,
+//! translated into the platform-agnostic [`jfn_input::Router`] dispatches.
 //!
-//! Runs on a dedicated thread (spawned by `platform.rs::win_init`);
-//! registers a `JellyfinCefInput` window class, creates a child of mpv's
-//! HWND covering the client area, and translates `WM_*` messages into
-//! the platform-agnostic `jfn_input_dispatch_*` entry points exposed by
-//! `src/input/src/lib.rs`.
+//! [`on_message`] runs inside the host window's WndProc on the window thread
+//! (`crate::host_window`). mpv's embedded VO child is disabled, so Win32
+//! routes its input here.
 
-#![allow(non_snake_case)]
-
-use parking_lot::Mutex;
-use std::cell::RefCell;
 use std::ffi::c_int;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{
     APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD, MK_CONTROL, MK_LBUTTON, MK_MBUTTON,
     MK_RBUTTON, MK_SHIFT,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows::Win32::UI::HiDpi::{
-    GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
-};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetFocus, VK_ADD, VK_BROWSER_BACK,
-    VK_BROWSER_FORWARD, VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN,
-    VK_END, VK_F4, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4,
-    VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_PRIOR, VK_RCONTROL, VK_RETURN,
-    VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    GetFocus, GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_ADD, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
+    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_F4, VK_HOME, VK_INSERT, VK_LCONTROL,
+    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0,
+    VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8,
+    VK_NUMPAD9, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_USERDATA, HCURSOR, HICON, HMENU, HTCLIENT, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KF_EXTENDED, LoadCursorW, MSG, OBJID_CLIENT, PostMessageW, PostThreadMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS, SetCursor, SetWindowLongPtrW, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_APPCOMMAND, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_QUIT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_VISIBLE, XBUTTON2,
+    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, HTCLIENT, IDC_APPSTARTING, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KF_EXTENDED, LoadCursorW, SetCursor, WM_APPCOMMAND,
+    WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON2,
 };
-use windows::core::{PCWSTR, w};
-
-const WM_JFN_RECREATE_WINDOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 2;
-
-const WM_MOUSELEAVE: u32 = 0x02A3;
+use windows::core::PCWSTR;
 
 use jfn_input::buttons::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use jfn_platform_abi::cursor::CursorShape;
@@ -51,51 +44,10 @@ use jfn_platform_abi::event_flags::{
 };
 use jfn_platform_abi::{LogicalPoint, PhysicalPoint, WindowExtent, WindowStateError};
 
+use jfn_input::HistoryDirection;
 use jfn_input::key::{KeyReport, PhysicalKey};
-use jfn_input::{
-    HistoryDirection, PointerFocus, jfn_input_dispatch_history_nav, jfn_input_dispatch_key,
-    jfn_input_dispatch_keyboard_focus, jfn_input_dispatch_mouse_button,
-    jfn_input_dispatch_mouse_leave, jfn_input_dispatch_mouse_move, jfn_input_dispatch_scroll,
-    jfn_input_dispatch_utf16,
-};
-use jfn_playback::shutdown::jfn_shutdown_initiate;
 
-use crate::menu::{WM_JFN_MENU_END, WM_JFN_MENU_TRACK};
-
-struct State {
-    input_hwnd_raw: usize,
-    thread_id: u32,
-    cursor_type: i32,
-}
-
-static STATE: Mutex<State> = Mutex::new(State {
-    input_hwnd_raw: 0,
-    thread_id: 0,
-    cursor_type: CursorShape::Pointer.as_raw(),
-});
-
-struct InputWindowState {
-    pointer: RefCell<PointerFocus>,
-}
-
-unsafe fn input_window_state<'a>(hwnd: HWND) -> Option<&'a InputWindowState> {
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const InputWindowState;
-    unsafe { raw.as_ref() }
-}
-
-fn destroy_input_window(hwnd: HWND, state: *const InputWindowState) {
-    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == state as isize {
-        let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, NO_USER_DATA) };
-    }
-    let _ = unsafe { DestroyWindow(hwnd) };
-}
-
-/// The input child window, or `None` before the input thread creates it and
-/// after it tears it down.
-pub(crate) fn input_hwnd() -> Option<HWND> {
-    let raw = STATE.lock().input_hwnd_raw;
-    (raw != 0).then_some(HWND(raw as *mut _))
-}
+use crate::host_window::{WindowThreadError, WindowThreadState};
 
 #[inline]
 fn loword_u32(v: u32) -> u16 {
@@ -147,7 +99,7 @@ fn logical_char(vk: u16) -> Option<char> {
     jfn_input::key::logical_char(mapped & 0x7fff_ffff)
 }
 
-/// Whether the input window's top-level ancestor is the foreground window.
+/// Whether the host window's top-level ancestor is the foreground window.
 /// A menu's tracking loop leaves it unchanged.
 fn toplevel_active(hwnd: HWND) -> bool {
     let toplevel = unsafe { GetAncestor(hwnd, GA_ROOT) };
@@ -304,10 +256,10 @@ fn is_button_down(msg: u32) -> bool {
 }
 
 /// The pointer position in the space CEF's view was sized in, mapped through
-/// the extent `crate::window` last sampled. The identity before the first
+/// the extent the window last published. The identity before the first
 /// sample exists.
-fn view_point(x: i32, y: i32) -> Result<LogicalPoint, WindowStateError> {
-    crate::scale::view_point(crate::window::client_extent(), PhysicalPoint { x, y })
+fn view_point(state: &WindowThreadState, x: i32, y: i32) -> Result<LogicalPoint, WindowStateError> {
+    crate::scale::view_point(state.extent(), PhysicalPoint { x, y })
 }
 
 fn window_point(p: LogicalPoint) -> jfn_platform_abi::WindowPoint {
@@ -315,18 +267,20 @@ fn window_point(p: LogicalPoint) -> jfn_platform_abi::WindowPoint {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum LeavePointError {
+pub(crate) enum PointerError {
     #[error(transparent)]
     Win32(#[from] windows::core::Error),
     #[error(transparent)]
     Scale(#[from] WindowStateError),
+    #[error(transparent)]
+    Busy(#[from] std::cell::BorrowMutError),
 }
 
-fn leave_point(hwnd: HWND) -> Result<LogicalPoint, LeavePointError> {
+fn leave_point(state: &WindowThreadState, hwnd: HWND) -> Result<LogicalPoint, PointerError> {
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt) }?;
     unsafe { ScreenToClient(hwnd, &mut pt) }.ok()?;
-    Ok(view_point(pt.x, pt.y)?)
+    Ok(view_point(state, pt.x, pt.y)?)
 }
 
 /// One debug line per press.
@@ -345,129 +299,132 @@ fn log_press(msg: u32, physical: PhysicalPoint, logical: LogicalPoint, extent: W
 
 const PROCESSED: LRESULT = LRESULT(0);
 const PROCESSED_TRUE: LRESULT = LRESULT(1);
-const NO_USER_DATA: isize = 0;
 
-unsafe extern "system" fn input_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+/// Shows `shape` as the cursor. A shape whose cursor fails to load leaves
+/// the cursor as it was.
+pub(crate) fn set_cursor(shape: CursorShape) -> windows::core::Result<()> {
+    let cursor = match shape {
+        CursorShape::None => None,
+        shape => Some(unsafe { LoadCursorW(None, cef_cursor_to_win(shape)) }?),
+    };
+    unsafe { SetCursor(cursor) };
+    Ok(())
+}
+
+/// Handles one input message for the host window; `None` leaves it to
+/// `DefWindowProcW`.
+pub(crate) fn on_message(
+    state: &WindowThreadState,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> Option<LRESULT> {
     match msg {
         WM_SETCURSOR if u32::from(loword_u32(lp.0 as u32)) == HTCLIENT => {
-            let shape =
-                CursorShape::from_cef(STATE.lock().cursor_type).unwrap_or(CursorShape::Pointer);
-            if shape == CursorShape::None {
-                unsafe { SetCursor(None) };
-                return PROCESSED_TRUE;
+            let shape = state.cursor.get();
+            match set_cursor(shape) {
+                Ok(()) => return Some(PROCESSED_TRUE),
+                Err(source) => state.fail(WindowThreadError::Cursor { shape, source }),
             }
-            match unsafe { LoadCursorW(None, cef_cursor_to_win(shape)) } {
-                Ok(cur) => {
-                    unsafe { SetCursor(Some(cur)) };
-                    return PROCESSED_TRUE;
-                }
-                Err(e) => tracing::error!(target: "platform", "cursor {shape:?}: {e}"),
-            }
-        }
-
-        WM_NCCREATE => {
-            let create = lp.0 as *const CREATESTRUCTW;
-            if let Some(create) = unsafe { create.as_ref() } {
-                let _ = unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize)
-                };
-            }
-        }
-
-        WM_NCDESTROY => {
-            let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, NO_USER_DATA) };
         }
 
         WM_MOUSEMOVE => {
-            let Some(state) = (unsafe { input_window_state(hwnd) }) else {
-                return PROCESSED;
-            };
-            match view_point(get_x_lparam(lp), get_y_lparam(lp)) {
+            if !state.leave_tracked.get() {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                match unsafe { TrackMouseEvent(&mut track) } {
+                    Ok(()) => state.leave_tracked.set(true),
+                    Err(e) => state.fail(WindowThreadError::MouseTracking(e)),
+                }
+            }
+            match view_point(state, get_x_lparam(lp), get_y_lparam(lp)) {
                 Ok(p) => match state.pointer.try_borrow_mut() {
                     Ok(mut focus) => {
-                        jfn_input_dispatch_mouse_move(
-                            &mut focus,
-                            window_point(p),
-                            mouse_modifiers(wp),
-                        );
+                        state
+                            .router
+                            .mouse_move(&mut focus, window_point(p), mouse_modifiers(wp));
                     }
-                    Err(e) => tracing::error!(target: "platform", "mouse move dropped: {e}"),
+                    Err(e) => state.fail(PointerError::from(e).into()),
                 },
-                Err(e) => tracing::error!(target: "platform", "mouse move dropped: {e}"),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
-            return PROCESSED;
+            return Some(PROCESSED);
         }
 
         WM_MOUSELEAVE => {
-            let Some(state) = (unsafe { input_window_state(hwnd) }) else {
-                return PROCESSED;
-            };
-            match leave_point(hwnd) {
+            state.leave_tracked.set(false);
+            match leave_point(state, hwnd) {
                 Ok(p) => match state.pointer.try_borrow_mut() {
                     Ok(mut focus) => {
-                        jfn_input_dispatch_mouse_leave(
-                            &mut focus,
-                            window_point(p),
-                            mouse_modifiers(wp),
-                        );
+                        state
+                            .router
+                            .mouse_leave(&mut focus, window_point(p), mouse_modifiers(wp));
                     }
-                    Err(e) => tracing::error!(target: "platform", "mouse leave dropped: {e}"),
+                    Err(e) => state.fail(PointerError::from(e).into()),
                 },
-                Err(e) => tracing::error!(target: "platform", "mouse leave dropped: {e}"),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
-            return PROCESSED;
+            return Some(PROCESSED);
         }
 
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP
         | WM_MBUTTONUP => {
             let down = is_button_down(msg);
             if down {
-                let _ = unsafe { SetFocus(Some(hwnd)) };
+                let _previous = unsafe { SetFocus(Some(hwnd)) };
+                if unsafe { GetFocus() } != hwnd {
+                    state.fail(WindowThreadError::Focus);
+                }
             }
             let physical = PhysicalPoint {
                 x: get_x_lparam(lp),
                 y: get_y_lparam(lp),
             };
-            let sampled = crate::window::client_extent();
+            let sampled = state.extent();
             let p = match crate::scale::view_point(sampled, physical) {
                 Ok(p) => p,
                 Err(e) => {
-                    tracing::error!(target: "platform", "mouse button dropped: {e}");
-                    return PROCESSED;
+                    state.fail(PointerError::from(e).into());
+                    return Some(PROCESSED);
                 }
             };
             if down && let Ok(extent) = sampled {
                 log_press(msg, physical, p, extent);
             }
-            jfn_input_dispatch_mouse_button(
+            state.router.mouse_button(
                 msg_to_button_code(msg),
                 if down { 1 } else { 0 },
                 window_point(p),
                 mouse_modifiers(wp),
             );
-            return PROCESSED;
+            return Some(PROCESSED);
         }
 
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let btn = get_xbutton_wparam(wp);
             if msg == WM_XBUTTONDOWN {
-                jfn_input_dispatch_history_nav(match btn {
+                state.router.history_nav(match btn {
                     XBUTTON2 => HistoryDirection::Forward,
                     _ => HistoryDirection::Back,
                 });
             }
-            return PROCESSED_TRUE;
+            return Some(PROCESSED_TRUE);
         }
 
         WM_APPCOMMAND => {
             let cmd = get_appcommand_lparam(lp) as u32;
             if cmd == APPCOMMAND_BROWSER_BACKWARD.0 {
-                jfn_input_dispatch_history_nav(HistoryDirection::Back);
-                return PROCESSED_TRUE;
+                state.router.history_nav(HistoryDirection::Back);
+                return Some(PROCESSED_TRUE);
             }
             if cmd == APPCOMMAND_BROWSER_FORWARD.0 {
-                jfn_input_dispatch_history_nav(HistoryDirection::Forward);
-                return PROCESSED_TRUE;
+                state.router.history_nav(HistoryDirection::Forward);
+                return Some(PROCESSED_TRUE);
             }
         }
 
@@ -477,15 +434,17 @@ unsafe extern "system" fn input_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 y: get_y_lparam(lp),
             };
             if let Err(e) = unsafe { ScreenToClient(hwnd, &mut pt) }.ok() {
-                tracing::error!(target: "platform", "mouse wheel dropped: ScreenToClient: {e}");
-                return PROCESSED;
+                state.fail(PointerError::from(e).into());
+                return Some(PROCESSED);
             }
             let delta = hiword_i16(wp.0 as u32) as i32;
-            match view_point(pt.x, pt.y) {
-                Ok(p) => jfn_input_dispatch_scroll(window_point(p), 0, delta, mouse_modifiers(wp)),
-                Err(e) => tracing::error!(target: "platform", "mouse wheel dropped: {e}"),
+            match view_point(state, pt.x, pt.y) {
+                Ok(p) => state
+                    .router
+                    .scroll(window_point(p), 0, delta, mouse_modifiers(wp)),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
-            return PROCESSED;
+            return Some(PROCESSED);
         }
 
         WM_MOUSEHWHEEL => {
@@ -494,35 +453,37 @@ unsafe extern "system" fn input_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 y: get_y_lparam(lp),
             };
             if let Err(e) = unsafe { ScreenToClient(hwnd, &mut pt) }.ok() {
-                tracing::error!(target: "platform", "mouse wheel dropped: ScreenToClient: {e}");
-                return PROCESSED;
+                state.fail(PointerError::from(e).into());
+                return Some(PROCESSED);
             }
             let delta = hiword_i16(wp.0 as u32) as i32;
-            match view_point(pt.x, pt.y) {
-                Ok(p) => jfn_input_dispatch_scroll(window_point(p), delta, 0, mouse_modifiers(wp)),
-                Err(e) => tracing::error!(target: "platform", "mouse wheel dropped: {e}"),
+            match view_point(state, pt.x, pt.y) {
+                Ok(p) => state
+                    .router
+                    .scroll(window_point(p), delta, 0, mouse_modifiers(wp)),
+                Err(e) => state.fail(PointerError::from(e).into()),
             }
-            return PROCESSED;
+            return Some(PROCESSED);
         }
 
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wp.0 as u16;
             if vk == VK_F4.0 && msg == WM_SYSKEYDOWN && is_key_down(VK_MENU.0) {
-                jfn_shutdown_initiate();
-                return PROCESSED;
+                state.playback.shutdown().request();
+                return Some(PROCESSED);
             }
             if vk == VK_BROWSER_BACK.0 || vk == VK_BROWSER_FORWARD.0 {
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                    jfn_input_dispatch_history_nav(match vk {
+                    state.router.history_nav(match vk {
                         v if v == VK_BROWSER_FORWARD.0 => HistoryDirection::Forward,
                         _ => HistoryDirection::Back,
                     });
                 }
-                return PROCESSED;
+                return Some(PROCESSED);
             }
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_sys = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
-            jfn_input_dispatch_key(KeyReport {
+            state.router.key(KeyReport {
                 pressed,
                 modifiers: keyboard_modifiers(wp, lp),
                 windows_key_code: vk as i32,
@@ -533,310 +494,27 @@ unsafe extern "system" fn input_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 logical: logical_char(vk),
                 physical: physical_key(lp),
             });
-            return PROCESSED;
+            return Some(PROCESSED);
         }
 
         WM_CHAR | WM_SYSCHAR => {
-            jfn_input_dispatch_utf16(
+            state.router.utf16(
                 wp.0 as u16,
                 keyboard_modifiers(wp, lp),
                 lp.0 as u32,
                 msg == WM_SYSCHAR,
             );
-            return PROCESSED;
-        }
-
-        WM_JFN_MENU_TRACK | WM_JFN_MENU_END => {
-            if let Err(e) = crate::menu::on_input_message(hwnd, msg) {
-                tracing::error!(target: "platform", "context menu: {e}");
-            }
-            return PROCESSED;
+            return Some(PROCESSED);
         }
 
         WM_SETFOCUS | WM_KILLFOCUS => {
-            jfn_input_dispatch_keyboard_focus(c_int::from(toplevel_active(hwnd)));
-            return PROCESSED;
+            state
+                .router
+                .keyboard_focus(c_int::from(toplevel_active(hwnd)));
+            return Some(PROCESSED);
         }
 
         _ => {}
     }
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
-/// Hands keyboard focus back to the input window when the app is re-activated.
-///
-/// Activating mpv's top-level window (Alt+Tab, the taskbar, a title-bar click,
-/// closing another window) makes `DefWindowProc` focus that top-level window
-/// itself; mpv runs with `input-vo-keyboard=no`, so every key then went
-/// nowhere until a click inside the window called `SetFocus` again. Runs on
-/// the input thread (out-of-context WinEvent), and only moves focus when it
-/// sits on the bare top-level window or nowhere, so menus and other windows
-/// keep theirs.
-unsafe extern "system" fn on_focus_event(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
-    id_object: i32,
-    _id_child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    let raw = STATE.lock().input_hwnd_raw;
-    if raw == 0 {
-        return;
-    }
-    let input = HWND(raw as *mut std::ffi::c_void);
-    let toplevel = unsafe { GetAncestor(input, GA_ROOT) };
-    if toplevel.is_invalid() || hwnd != toplevel {
-        return;
-    }
-    let relevant = match event {
-        EVENT_SYSTEM_FOREGROUND => true,
-        EVENT_OBJECT_FOCUS => id_object == OBJID_CLIENT.0,
-        _ => false,
-    };
-    if !relevant {
-        return;
-    }
-    let focused = unsafe { GetFocus() };
-    if focused.is_invalid() || focused == toplevel {
-        let _ = unsafe { SetFocus(Some(input)) };
-    }
-}
-
-const CLASS_NAME: PCWSTR = w!("JellyfinCefInput");
-
-pub(crate) fn jfn_input_windows_run_input_thread(mpv_hwnd: *mut std::ffi::c_void) {
-    let mpv = HWND(mpv_hwnd);
-    let tid = unsafe { GetCurrentThreadId() };
-
-    {
-        let mut s = STATE.lock();
-        s.thread_id = tid;
-    }
-
-    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: Default::default(),
-        lpfnWndProc: Some(input_wndproc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: hinst.into(),
-        hIcon: HICON::default(),
-        hCursor: HCURSOR::default(),
-        hbrBackground: Default::default(),
-        lpszMenuName: PCWSTR::null(),
-        lpszClassName: CLASS_NAME,
-        hIconSm: HICON::default(),
-    };
-    unsafe { RegisterClassExW(&wc) };
-
-    let window_state = Box::new(InputWindowState {
-        pointer: RefCell::new(PointerFocus::new()),
-    });
-    let state_ptr: *const InputWindowState = std::ptr::from_ref(&*window_state);
-
-    let mut rc = RECT::default();
-    let _ = unsafe { GetClientRect(mpv, &mut rc) };
-
-    let input_hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS_NAME,
-            w!(""),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
-            0,
-            0,
-            rc.right - rc.left,
-            rc.bottom - rc.top,
-            Some(mpv),
-            Some(HMENU(std::ptr::null_mut())),
-            Some(hinst.into()),
-            Some(state_ptr.cast::<std::ffi::c_void>()),
-        )
-    };
-
-    let input_hwnd = match input_hwnd {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::error!("CreateWindowExW(JellyfinCefInput) failed: {e:?}");
-            STATE.lock().thread_id = 0;
-            return;
-        }
-    };
-    STATE.lock().input_hwnd_raw = input_hwnd.0 as usize;
-
-    {
-        let mut ir = RECT::default();
-        let _ = unsafe { GetClientRect(input_hwnd, &mut ir) };
-        let thread_awareness =
-            unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) }.0;
-        tracing::debug!(
-            target: "platform",
-            "input window: size={}x{} parent_client={}x{} thread_awareness={}",
-            ir.right - ir.left, ir.bottom - ir.top,
-            rc.right - rc.left, rc.bottom - rc.top,
-            thread_awareness,
-        );
-    }
-
-    let mpv_tid = unsafe { GetWindowThreadProcessId(mpv, None) };
-    let _ = unsafe { AttachThreadInput(tid, mpv_tid, true) };
-    let _ = unsafe { SetFocus(Some(input_hwnd)) };
-
-    let pid = unsafe { GetCurrentProcessId() };
-    let focus_hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_FOCUS]
-        .into_iter()
-        .map(|ev| unsafe {
-            SetWinEventHook(ev, ev, None, Some(on_focus_event), pid, 0, WINEVENT_OUTOFCONTEXT)
-        })
-        .filter(|h| {
-            if h.is_invalid() {
-                tracing::warn!(
-                    target: "platform",
-                    "SetWinEventHook failed; focus is not restored on re-activation"
-                );
-            }
-            !h.is_invalid()
-        })
-        .collect();
-
-    let mut m = MSG::default();
-    while unsafe { GetMessageW(&mut m, None, 0, 0).0 } > 0 {
-        if m.hwnd.is_invalid() && m.message == WM_JFN_RECREATE_WINDOW {
-            let old = STATE.lock().input_hwnd_raw;
-            if old != 0 {
-                destroy_input_window(HWND(old as *mut std::ffi::c_void), state_ptr);
-                STATE.lock().input_hwnd_raw = 0;
-            }
-            recreate_input_child_window(
-                HWND(m.lParam.0 as *mut std::ffi::c_void),
-                hinst,
-                tid,
-                state_ptr,
-            );
-            continue;
-        }
-        unsafe {
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-    }
-
-    for h in focus_hooks {
-        let _ = unsafe { UnhookWinEvent(h) };
-    }
-
-    if STATE.lock().input_hwnd_raw != 0 {
-        // The child may have been recreated since startup; destroy the current one.
-        let raw = STATE.lock().input_hwnd_raw;
-        destroy_input_window(HWND(raw as *mut std::ffi::c_void), state_ptr);
-        STATE.lock().input_hwnd_raw = 0;
-    }
-    let _ = unsafe { UnregisterClassW(CLASS_NAME, Some(hinst.into())) };
-    STATE.lock().thread_id = 0;
-    drop(window_state);
-}
-
-/// Build a fresh input child window parented to `new_mpv_hwnd`, from the
-/// input thread itself (`AttachThreadInput`/`SetFocus` require running
-/// on the thread whose input queue attaches to the target). The old
-/// child window need not be explicitly destroyed — Windows already did
-/// so as a side effect of its parent (the old mpv HWND) being
-/// destroyed. The window class is already registered process-wide from
-/// `jfn_input_windows_run_input_thread`'s startup, so it isn't
-/// re-registered here.
-fn recreate_input_child_window(
-    new_mpv_hwnd: HWND,
-    hinst: windows::Win32::Foundation::HMODULE,
-    own_tid: u32,
-    state: *const InputWindowState,
-) {
-    let mut rc = RECT::default();
-    let _ = unsafe { GetClientRect(new_mpv_hwnd, &mut rc) };
-
-    let input_hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS_NAME,
-            w!(""),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
-            0,
-            0,
-            rc.right - rc.left,
-            rc.bottom - rc.top,
-            Some(new_mpv_hwnd),
-            Some(HMENU(std::ptr::null_mut())),
-            Some(hinst.into()),
-            Some(state.cast::<std::ffi::c_void>()),
-        )
-    };
-    let input_hwnd = match input_hwnd {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::error!("CreateWindowExW(JellyfinCefInput) recreate failed: {e:?}");
-            return;
-        }
-    };
-    STATE.lock().input_hwnd_raw = input_hwnd.0 as usize;
-
-    // Share input queue with the new mpv window so SetFocus across
-    // windows works, same as the initial creation.
-    let mpv_tid = unsafe { GetWindowThreadProcessId(new_mpv_hwnd, None) };
-    let _ = unsafe { AttachThreadInput(own_tid, mpv_tid, true) };
-    let _ = unsafe { SetFocus(Some(input_hwnd)) };
-    tracing::info!(target: "platform", "input child window recreated against new mpv hwnd");
-}
-
-/// Post a request to recreate the input child window against
-/// `new_mpv_hwnd_raw`, run on the input thread. See
-/// `recreate_input_child_window` and `WM_JFN_RECREATE_WINDOW`.
-pub(crate) fn jfn_input_windows_recreate(new_mpv_hwnd_raw: usize) {
-    let tid = STATE.lock().thread_id;
-    if tid != 0 {
-        let _ = unsafe {
-            PostThreadMessageW(
-                tid,
-                WM_JFN_RECREATE_WINDOW,
-                WPARAM(0),
-                LPARAM(new_mpv_hwnd_raw as isize),
-            )
-        };
-    }
-}
-
-pub(crate) fn jfn_input_windows_stop_input_thread() {
-    let tid = STATE.lock().thread_id;
-    if tid != 0 {
-        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
-    }
-}
-
-pub(crate) fn jfn_input_windows_resize_to_parent(pw: c_int, ph: c_int) {
-    let hwnd_raw = STATE.lock().input_hwnd_raw;
-    if hwnd_raw == 0 {
-        return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
-    let flags: SET_WINDOW_POS_FLAGS =
-        SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOMOVE.0 | SWP_NOACTIVATE.0);
-    let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, pw, ph, flags) };
-}
-
-/// Platform::set_cursor — invoked from the CEF UI thread. Stores the
-/// pending cursor type and posts a synthetic WM_SETCURSOR so the input
-/// thread applies it via SetCursor (which is thread-affine).
-pub(crate) fn jfn_input_windows_set_cursor(t: c_int) {
-    let hwnd_raw = {
-        let mut s = STATE.lock();
-        s.cursor_type = t;
-        s.input_hwnd_raw
-    };
-    if hwnd_raw == 0 {
-        return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
-    let _ = unsafe { PostMessageW(Some(hwnd), WM_SETCURSOR, WPARAM(hwnd_raw), LPARAM(1)) };
+    None
 }

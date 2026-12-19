@@ -24,11 +24,21 @@ const RUNTIME_NAME: &str = if cfg!(target_os = "macos") {
 };
 
 pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
-    let src = paths::mpv_source_dir();
-    let build_dir = paths::mpv_build_dir(out);
+    let src = paths::mpv_source_dir()?;
+    let build_dir = out.join("mpv-build");
     let cplayer_flag = if cplayer { "true" } else { "false" };
 
-    if !build_dir.join("build.ninja").exists() {
+    if build_dir.join("build.ninja").exists() {
+        let status = Command::new("meson")
+            .args(["configure"])
+            .arg(&build_dir)
+            .arg(format!("-Dcplayer={cplayer_flag}"))
+            .status()
+            .context("spawn meson configure")?;
+        if !status.success() {
+            bail!("meson configure failed");
+        }
+    } else {
         println!("Configuring mpv with meson (cplayer={cplayer_flag})...");
         std::fs::create_dir_all(out)?;
         let status = Command::new("meson")
@@ -44,16 +54,6 @@ pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
         if !status.success() {
             bail!("meson setup failed");
         }
-    } else {
-        let status = Command::new("meson")
-            .args(["configure"])
-            .arg(&build_dir)
-            .arg(format!("-Dcplayer={cplayer_flag}"))
-            .status()
-            .context("spawn meson configure")?;
-        if !status.success() {
-            bail!("meson configure failed");
-        }
     }
 
     println!("Building mpv (meson handles incremental builds)...");
@@ -67,11 +67,10 @@ pub fn build(out: &Path, cplayer: bool) -> Result<Mpv> {
         bail!("meson compile failed");
     }
 
-    let library = library_path(&build_dir);
+    let library = build_dir.join(LINK_NAME);
     if !library.exists() {
         bail!("mpv library not built at {}", library.display());
     }
-    let _ = library;
     Ok(Mpv { build_dir })
 }
 
@@ -109,11 +108,7 @@ pub fn system() -> Result<Mpv> {
     })
 }
 
-pub fn library_path(build_dir: &Path) -> PathBuf {
-    build_dir.join(LINK_NAME)
-}
-
 /// The shared library filename used at runtime (with SONAME).
-pub fn runtime_library_name() -> &'static str {
+pub const fn runtime_library_name() -> &'static str {
     RUNTIME_NAME
 }

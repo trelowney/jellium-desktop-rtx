@@ -1,5 +1,4 @@
-use cef::rc::Rc;
-use cef::{ImplTask, Task, WrapTask, wrap_task};
+use crate::cef_object::CefObject;
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -9,158 +8,288 @@ use super::Inner;
 use crate::frame_rate::FrameRate;
 use crate::ui_task::{UiTaskRejected, post_ui, post_ui_delayed};
 use crate::web_overlay::CloseDeliveryError;
+use jfn_platform_abi::PlatformError;
 
-wrap_task! {
-    struct ApplyResizeTask {
-        inner: Arc<Inner>,
+#[derive(Clone)]
+struct ApplyResizeTask {
+    inner: Arc<Inner>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for ApplyResizeTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
-    impl Task {
-        fn execute(&self) {
-            if let Some(Err(e)) = self.inner.session.dispatch(|| self.inner.apply_pending_resize()) {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("pending resize: {e}"),
-                );
-            }
+}
+
+impl cef::rc::Rc for ApplyResizeTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for ApplyResizeTask {
+    fn execute(&self) {
+        if let Some(Err(e)) = self
+            .inner
+            .session
+            .dispatch(|| self.inner.apply_pending_resize())
+        {
+            self.inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("pending resize", e));
         }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }
 
 pub(super) fn post_apply_resize(inner: Arc<Inner>, delay_ms: i64) -> Result<(), UiTaskRejected> {
     let session = Arc::clone(&inner.session);
     session
-        .dispatch(|| post_ui_delayed(&mut ApplyResizeTask::new(inner), delay_ms))
+        .dispatch(|| {
+            post_ui_delayed(
+                &mut cef::Task::new(ApplyResizeTask {
+                    inner,
+                    cef: CefObject::default(),
+                }),
+                delay_ms,
+            )
+        })
         .unwrap_or(Ok(()))
 }
 
-wrap_task! {
-    struct SetRefreshTask {
-        inner: Arc<Inner>,
-        target: FrameRate,
+#[derive(Clone)]
+struct SetRefreshTask {
+    inner: Arc<Inner>,
+    target: FrameRate,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for SetRefreshTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
-    impl Task {
-        fn execute(&self) {
-            self.inner.session.dispatch(|| self.inner.apply_set_refresh(self.target));
-        }
+}
+
+impl cef::rc::Rc for SetRefreshTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for SetRefreshTask {
+    fn execute(&self) {
+        self.inner
+            .session
+            .dispatch(|| self.inner.apply_set_refresh(self.target));
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }
 
 pub(super) fn post_set_refresh(inner: Arc<Inner>, target: FrameRate) -> Result<(), UiTaskRejected> {
     let session = Arc::clone(&inner.session);
     session
-        .dispatch(|| post_ui(&mut SetRefreshTask::new(inner, target)))
+        .dispatch(|| {
+            post_ui(&mut cef::Task::new(SetRefreshTask {
+                inner,
+                target,
+                cef: CefObject::default(),
+            }))
+        })
         .unwrap_or(Ok(()))
 }
 
-wrap_task! {
-    struct PasteJsTask {
-        inner: Arc<Inner>,
-        text: String,
+#[derive(Clone)]
+struct PasteJsTask {
+    inner: Arc<Inner>,
+    text: String,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for PasteJsTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
-    impl Task {
-        fn execute(&self) {
-            let text = jfn_js_json::to_js_json(&self.text).unwrap_or_else(|| "\"\"".to_string());
-            let js = format!("document.execCommand('insertText',false,{text});");
-            self.inner.session.dispatch(|| self.inner.exec_js_focused(&js));
-        }
+}
+
+impl cef::rc::Rc for PasteJsTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for PasteJsTask {
+    fn execute(&self) {
+        let text = match jfn_js_json::to_js_json(&self.text) {
+            Ok(text) => text,
+            Err(e) => {
+                self.inner
+                    .surface()
+                    .platform()
+                    .failed(PlatformError::new("paste", e));
+                return;
+            }
+        };
+        let js = format!("document.execCommand('insertText',false,{text});");
+        self.inner
+            .session
+            .dispatch(|| self.inner.exec_js_focused(&js));
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }
 
 pub(super) fn post_paste_js(inner: Arc<Inner>, text: String) -> Result<(), UiTaskRejected> {
     let session = Arc::clone(&inner.session);
     session
-        .dispatch(|| post_ui(&mut PasteJsTask::new(inner, text)))
+        .dispatch(|| {
+            post_ui(&mut cef::Task::new(PasteJsTask {
+                inner,
+                text,
+                cef: CefObject::default(),
+            }))
+        })
         .unwrap_or(Ok(()))
 }
 
-/// The reply slot of the one close task: sent from TID_UI, never blocking.
+/// The reply slot of the one close task: sent from `TID_UI`, never blocking.
 type CloseDelivered = Arc<Mutex<Option<oneshot::Sender<()>>>>;
 
-wrap_task! {
-    struct CloseTask {
-        inner: Arc<Inner>,
-        delivered: CloseDelivered,
-    }
-    impl Task {
-        fn execute(&self) {
-            // One step on TID_UI: hide, wait for the Hidden commit to land,
-            // close. No other UI-thread work runs in between.
-            let _ = self
-                .inner
-                .surface()
-                .set_visibility(&self.inner.session, jfn_platform_abi::Visibility::Hidden);
-            self.inner.menu_reset();
-            self.inner.close_browser_force();
-            if let Some(delivered) = self.delivered.lock().take() {
-                let _ = delivered.send(());
-            }
-        }
+#[derive(Clone)]
+struct CloseTask {
+    inner: Arc<Inner>,
+    delivered: CloseDelivered,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for CloseTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
 }
 
-/// Posts the one browser-close task onto TID_UI and waits for its outcome. If
+impl cef::rc::Rc for CloseTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for CloseTask {
+    fn execute(&self) {
+        // One step on TID_UI: hide, wait for the Hidden commit to land,
+        // close. No other UI-thread work runs in between.
+        self.inner
+            .surface()
+            .set_visibility(&self.inner.session, jfn_platform_abi::Visibility::Hidden);
+        self.inner.menu_reset();
+        self.inner.close_browser_force();
+        let delivered = self.delivered.lock().take();
+        if let Some(delivered) = delivered
+            && delivered.send(()).is_err()
+        {
+            self.inner.surface().platform().failed(PlatformError::new(
+                "web overlay close",
+                CloseDeliveryError::Abandoned,
+            ));
+        }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+/// Posts the one browser-close task onto `TID_UI` and waits for its outcome. If
 /// the post is rejected, this returns before ownership transfers. If CEF
 /// accepts the task and then cancels it, the dropped reply sender reports that.
 /// If the task is delivered, this waits for the client's owner channel to
 /// close, which happens after `OnBeforeClose`.
-pub(crate) async fn post_close_and_wait(
-    inner: Arc<Inner>,
-    deadline: std::time::Instant,
-) -> Result<(), CloseDeliveryError> {
+pub async fn post_close_and_wait(inner: Arc<Inner>) -> Result<(), CloseDeliveryError> {
     let owner_disconnected = inner.owner_disconnection();
-    let session = Arc::clone(&inner.session);
     let (delivered, delivery) = oneshot::channel();
     let accepted = {
-        let mut task = CloseTask::new(inner, Arc::new(Mutex::new(Some(delivered))));
+        let mut task = cef::Task::new(CloseTask {
+            inner,
+            delivered: Arc::new(Mutex::new(Some(delivered))),
+            cef: CefObject::default(),
+        });
         post_ui(&mut task).is_ok()
     };
     if !accepted {
         return Err(CloseDeliveryError::PostRejected);
     }
-    wait_for_close(&session, delivery, owner_disconnected, deadline).await
+    wait_for_close(delivery, owner_disconnected).await
 }
 
 async fn wait_for_close(
-    session: &crate::runtime::Session,
     delivery: oneshot::Receiver<()>,
     owner_disconnected: UnboundedSender<Infallible>,
-    deadline: std::time::Instant,
 ) -> Result<(), CloseDeliveryError> {
-    match session.wait_until(deadline, delivery).await {
-        None => return Err(CloseDeliveryError::Timeout("close delivery")),
-        Some(Err(_)) => return Err(CloseDeliveryError::TaskCanceled),
-        Some(Ok(())) => {}
-    }
-    session
-        .wait_until(deadline, owner_disconnected.closed())
+    delivery
         .await
-        .ok_or(CloseDeliveryError::Timeout("browser owner release"))
+        .map_err(|_| CloseDeliveryError::TaskCanceled)?;
+    owner_disconnected.closed().await;
+    Ok(())
 }
 
-wrap_task! {
-    struct SetHiddenTask {
-        inner: Arc<Inner>,
-        hidden: bool,
-    }
-    impl Task {
-        fn execute(&self) {
-            self.inner.session.dispatch(|| self.inner.cef_was_hidden(self.hidden));
-        }
+#[derive(Clone)]
+struct SetHiddenTask {
+    inner: Arc<Inner>,
+    hidden: bool,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for SetHiddenTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
 }
 
-pub(crate) fn post_set_hidden(inner: Arc<Inner>, hidden: bool) -> Result<(), UiTaskRejected> {
+impl cef::rc::Rc for SetHiddenTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for SetHiddenTask {
+    fn execute(&self) {
+        self.inner
+            .session
+            .dispatch(|| self.inner.cef_was_hidden(self.hidden));
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+pub fn post_set_hidden(inner: Arc<Inner>, hidden: bool) -> Result<(), UiTaskRejected> {
     let session = Arc::clone(&inner.session);
     session
-        .dispatch(|| post_ui(&mut SetHiddenTask::new(inner, hidden)))
+        .dispatch(|| {
+            post_ui(&mut cef::Task::new(SetHiddenTask {
+                inner,
+                hidden,
+                cef: CefObject::default(),
+            }))
+        })
         .unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
     /// Multi-thread, as the process's shared runtime is.
     fn runtime() -> tokio::runtime::Runtime {
@@ -168,10 +297,6 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
-    }
-
-    fn session(rt: &tokio::runtime::Runtime) -> crate::runtime::Session {
-        crate::runtime::Session::new(rt.handle())
     }
 
     fn owner() -> (
@@ -182,18 +307,13 @@ mod tests {
     }
 
     #[test]
-    fn accepted_close_reports_delivery_timeout() {
+    fn accepted_close_waits_for_its_delivery() {
         let (_sender, delivery) = oneshot::channel();
         let (disconnected, _owner) = owner();
-        let rt = runtime();
+        let close = pin!(wait_for_close(delivery, disconnected));
         assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now()
-            )),
-            Err(CloseDeliveryError::Timeout("close delivery"))
+            close.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
         );
     }
 
@@ -204,30 +324,20 @@ mod tests {
         let (disconnected, _owner) = owner();
         let rt = runtime();
         assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now()
-            )),
+            rt.block_on(wait_for_close(delivery, disconnected)),
             Err(CloseDeliveryError::TaskCanceled)
         );
     }
 
     #[test]
-    fn delivered_close_reports_owner_timeout() {
+    fn delivered_close_waits_for_the_owner_release() {
         let (sender, delivery) = oneshot::channel();
         assert!(sender.send(()).is_ok());
         let (disconnected, _owner) = owner();
-        let rt = runtime();
+        let close = pin!(wait_for_close(delivery, disconnected));
         assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now()
-            )),
-            Err(CloseDeliveryError::Timeout("browser owner release"))
+            close.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
         );
     }
 
@@ -238,14 +348,6 @@ mod tests {
         let (disconnected, owner) = owner();
         drop(owner);
         let rt = runtime();
-        assert_eq!(
-            rt.block_on(wait_for_close(
-                &session(&rt),
-                delivery,
-                disconnected,
-                Instant::now() + Duration::from_secs(1)
-            )),
-            Ok(())
-        );
+        assert_eq!(rt.block_on(wait_for_close(delivery, disconnected)), Ok(()));
     }
 }

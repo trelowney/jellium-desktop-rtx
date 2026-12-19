@@ -1,12 +1,13 @@
-use crate::subscriptions::Subscribers;
+/// Wakes everything that follows the window. Callbacks run on the publishing
+/// thread, so they post their work without blocking it.
+pub use crate::subscriptions::Subscribers as WindowChanges;
 pub use crate::subscriptions::Subscription as WindowSubscription;
-use std::sync::LazyLock;
 
 use crate::geometry::{
     ExtentError, PointsToPixelsError, WindowBasis, WindowExtent, WindowPlacement, WindowPos,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowState {
     pub extent: WindowExtent,
     pub position: Option<WindowPos>,
@@ -32,6 +33,8 @@ pub enum WindowStateError {
     WindowRect,
     #[error("the window's monitor info could not be read")]
     MonitorInfo,
+    #[error("the display scale could not be read")]
+    DisplayScale,
     #[error("window position: {0}")]
     Position(#[from] PointsToPixelsError),
     #[error("the platform is gone")]
@@ -39,24 +42,16 @@ pub enum WindowStateError {
 }
 
 pub trait WindowSource: Send + Sync {
+    /// # Errors
+    /// Fails when the window does not exist yet or its state is incoherent.
     fn window_state(&self) -> Result<WindowState, WindowStateError>;
 
+    /// # Errors
+    /// Fails when [`WindowSource::window_state`] fails.
     fn window_placement(&self) -> Result<Option<WindowPlacement>, WindowStateError> {
         Ok(self
             .window_state()?
             .position
             .map(|position| WindowPlacement::new(None, position)))
     }
-}
-
-static WINDOW_SUBSCRIBERS: LazyLock<Subscribers> = LazyLock::new(Subscribers::new);
-
-/// Registers a wakeup run inline on the publishing thread. Callbacks must post
-/// their work without blocking the publisher. Retain the token while listening.
-pub fn subscribe_window_changed(f: fn()) -> WindowSubscription {
-    WINDOW_SUBSCRIBERS.subscribe(f)
-}
-
-pub fn notify_window_changed() {
-    WINDOW_SUBSCRIBERS.notify();
 }

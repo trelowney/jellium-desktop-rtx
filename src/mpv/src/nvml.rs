@@ -92,6 +92,7 @@ mod imp {
         })
     }
 
+    #[must_use]
     pub fn gpu_load() -> Option<GpuLoad> {
         let nvml = NVML.get_or_init(load).as_ref()?;
         let mut util = Utilization::default();
@@ -111,12 +112,11 @@ mod imp {
 
     /// RTX video enhancement is Windows-only in this build, so there is nothing
     /// for the figure to corroborate elsewhere.
-    pub fn gpu_load() -> Option<GpuLoad> {
+    #[must_use]
+    pub const fn gpu_load() -> Option<GpuLoad> {
         None
     }
 }
 
 /// Current GPU utilisation, or `None` when NVML is unavailable.
-pub fn gpu_load() -> Option<GpuLoad> {
-    imp::gpu_load()
-}
+pub use imp::gpu_load;

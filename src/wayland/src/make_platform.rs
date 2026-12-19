@@ -4,7 +4,7 @@
 //! opaque `SurfaceHandle`s from the Platform trait are converted here into
 //! the crate's domain types before reaching any internal module. The factory
 //! returns the concrete type; `jfn_app_main` boxes it as `Box<dyn Platform>`
-//! before handing it to `jfn_platform_abi::install`.
+//! before handing it to `jfn_platform_abi::PreparedPlatform::claim`.
 
 #![allow(non_snake_case)]
 // The Platform trait carries raw pointers for non-paint entry points;
@@ -21,9 +21,9 @@ use crate::wl_ops;
 use jfn_platform_abi::LocalBoxFuture;
 use jfn_platform_abi::cursor::CursorShape;
 pub use jfn_platform_abi::{
-    DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, Presented, ResizeGate,
-    SurfaceHandle, SurfaceSize, TitlebarControls, Visibility, VisibilityCommit, WindowDecorations,
-    WindowOwner,
+    DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, PlatformError,
+    PlatformInitError, Presented, ResizeGate, SurfaceHandle, SurfaceSize, TitlebarControls,
+    Visibility, VisibilityCommit, WindowDecorations, WindowOwner,
 };
 
 // =====================================================================
@@ -49,33 +49,53 @@ impl TitlebarControls for WaylandTitlebar {
     }
 
     fn start_resize(&self, edge: c_int) {
-        self.rt.root().start_resize(self.rt.seat(), edge as u32);
+        self.rt
+            .root()
+            .start_resize(self.rt.seat(), edge.cast_unsigned());
     }
 }
 
 pub struct WaylandPlatform {
     runtime: &'static WlRuntime,
     mpv_host: crate::mpv_host::WaylandMpvHost,
+    media_sink: jfn_linux_util::mpris::MprisSink,
+    dbus: std::sync::Arc<jfn_linux_util::dbus::Dbus>,
+    xdg_open: jfn_linux_util::open_url::XdgOpen,
     window_source: crate::window_source::WaylandWindowSource,
     titlebar: WaylandTitlebar,
     shared_texture: AtomicBool,
     primary: crate::selection::WlPrimary,
+    main_thread: jfn_platform_abi::MainThreadPark,
 }
 
 impl WaylandPlatform {
-    pub fn new(paint_request: Option<WlPaintOverride>) -> Self {
-        let runtime = WlRuntime::install(paint_request);
+    #[must_use]
+    pub fn new(
+        paint_request: Option<WlPaintOverride>,
+        playback: jfn_playback::CoordinatorHandle,
+        router: std::sync::Arc<jfn_input::Router>,
+        refresh: jfn_gpu_paint::DisplayRefresh,
+    ) -> Self {
+        let runtime = WlRuntime::install(paint_request, router, playback.clone(), refresh);
+        let dbus = std::sync::Arc::new(jfn_linux_util::dbus::Dbus::new());
         Self {
             runtime,
             mpv_host: crate::mpv_host::WaylandMpvHost::new(runtime),
+            xdg_open: jfn_linux_util::open_url::XdgOpen::new(playback.shutdown().clone()),
+            media_sink: jfn_linux_util::mpris::MprisSink::new(
+                playback,
+                std::sync::Arc::clone(&dbus),
+            ),
+            dbus,
             window_source: crate::window_source::WaylandWindowSource::new(runtime),
             titlebar: WaylandTitlebar { rt: runtime },
             shared_texture: AtomicBool::new(true),
             primary: crate::selection::WlPrimary { rt: runtime },
+            main_thread: jfn_platform_abi::MainThreadPark::default(),
         }
     }
 
-    fn rt(&self) -> &'static WlRuntime {
+    const fn rt(&self) -> &'static WlRuntime {
         self.runtime
     }
 }
@@ -93,12 +113,14 @@ impl Platform for WaylandPlatform {
 
     fn window_decoration_options(&self) -> jfn_platform_abi::DecorationOptions {
         jfn_platform_abi::DecorationOptions::with_server(
-            cfg!(feature = "kde-palette") && self.rt().decorations().kde_palette,
+            cfg!(feature = "kde-palette") && self.rt().titlebar_palette_advertised(),
         )
     }
 
-    fn early_init(&self) {
-        self.rt().probe_decorations();
+    fn early_init(&self) -> Result<(), PlatformInitError> {
+        self.rt()
+            .probe_decorations()
+            .map_err(|e| PlatformInitError::backend("Wayland decoration probe", e))
     }
 
     fn init<'a>(
@@ -109,9 +131,12 @@ impl Platform for WaylandPlatform {
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
-            crate::lifecycle::init(self.rt(), gpu).await?;
-            jfn_linux_util::dbus::start(rt);
-            Ok(())
+            if crate::lifecycle::init(self.rt(), gpu)? != WlPaintOverride::Dmabuf {
+                self.set_shared_texture_unsupported();
+            }
+            self.dbus
+                .start(rt)
+                .map_err(|e| PlatformInitError::backend("D-Bus start", e))
         })
     }
 
@@ -119,32 +144,45 @@ impl Platform for WaylandPlatform {
         &'a self,
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
-        Box::pin(async move { crate::lifecycle::cleanup(self.rt()).await })
+        Box::pin(async move {
+            let dbus = self.dbus.stop().await;
+            let released = crate::lifecycle::cleanup(self.rt());
+            jfn_platform_abi::DetachError::first([dbus, released])
+        })
     }
 
     fn post_window_cleanup(
         &self,
         _access: &jfn_platform_abi::LifecycleAccess,
     ) -> Result<(), jfn_platform_abi::HostReleaseError> {
-        let stopped = self.rt().proxy().stop();
-        // Every release runs; a failed one is reported after the rest.
-        #[cfg(feature = "kde-palette")]
-        crate::kde_palette::post_window_cleanup(self.rt());
-        stopped.map_err(|e| jfn_platform_abi::HostReleaseError::new("mpv proxy socket removal", e))
+        // Every release runs, and the error carries every one that failed.
+        jfn_platform_abi::DetachError::first([
+            self.rt()
+                .proxy()
+                .stop()
+                .map_err(|e| jfn_platform_abi::DetachError::new("mpv proxy socket removal", e)),
+            #[cfg(feature = "kde-palette")]
+            crate::kde_palette::post_window_cleanup(self.rt()).map_err(|e| {
+                jfn_platform_abi::DetachError::new("titlebar color scheme removal", e)
+            }),
+        ])
+        .map_err(|e| jfn_platform_abi::HostReleaseError::new("window host", e))
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
-        SurfaceHandle::from_ptr(wl_ops::alloc_surface(self.rt(), initial, placement) as *mut c_void)
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Web)
+            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Shell)
+            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         wl_ops::free_surface(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
         )
     }
 
@@ -155,7 +193,7 @@ impl Platform for WaylandPlatform {
     ) -> Result<Presented, PaintFrame<'a>> {
         wl_ops::present(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
             frame,
         )
     }
@@ -165,30 +203,16 @@ impl Platform for WaylandPlatform {
     fn surface_window_target(&self, s: SurfaceHandle) -> Option<jfn_platform_abi::WindowTarget> {
         wl_ops::window_target(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
         )
     }
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
         wl_ops::set_visibility(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
             visibility,
         )
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        // SAFETY: a `&[SurfaceHandle]` (i.e. `&[*mut c_void]`) and a
-        // `&[*mut PlatformSurface]` have identical layout; each handle was
-        // minted by this backend's `alloc_surface`.
-        let typed: &[*mut crate::wl_state::PlatformSurface] = unsafe {
-            std::slice::from_raw_parts(
-                ordered.as_ptr() as *const *mut crate::wl_state::PlatformSurface,
-                ordered.len(),
-            )
-        };
-        wl_ops::restack(self.rt(), typed)
-            .map_err(|e| jfn_platform_abi::StackError::new("Wayland restack", e))
     }
 
     fn menu_delivery(
@@ -203,7 +227,7 @@ impl Platform for WaylandPlatform {
     }
 
     fn media_session(&self) -> &dyn jfn_platform_abi::MediaSink {
-        &jfn_linux_util::mpris::MprisSink
+        &self.media_sink
     }
 
     fn cef_paths(&self) -> std::io::Result<jfn_platform_abi::CefPaths> {
@@ -235,6 +259,14 @@ impl Platform for WaylandPlatform {
 
     // the Wayland event loop runs on its own thread; the app main thread has
     // nothing to drain
+    fn run_main_loop(&self) -> jfn_platform_abi::LocalBoxFuture<'_, ()> {
+        Box::pin(self.main_thread.released())
+    }
+
+    fn wake_main_loop(&self) {
+        self.main_thread.release();
+    }
+
     fn pump(&self) {}
 
     // platform init resolves shared-texture support, so CEF's bring-up cannot
@@ -243,34 +275,27 @@ impl Platform for WaylandPlatform {
         false
     }
 
-    fn set_fullscreen(&self, v: bool) {
+    fn set_fullscreen(&self, v: bool) -> Result<(), PlatformError> {
         self.rt().root().set_fullscreen(v);
+        Ok(())
     }
 
-    fn toggle_fullscreen(&self) {
+    fn toggle_fullscreen(&self) -> Result<(), PlatformError> {
         self.rt().root().toggle_fullscreen();
+        Ok(())
     }
 
     fn scale(&self) -> Result<jfn_platform_abi::Scale, jfn_platform_abi::WindowStateError> {
         Ok(self.rt().window().scale())
     }
 
-    /// The output containing `at`, else the first usable output. When the
-    /// probe names no output this backend answers with the scale it reports
-    /// for its own window, logging the probe's error.
-    fn display_scale(&self, at: Option<jfn_platform_abi::WindowPos>) -> jfn_platform_abi::Scale {
-        let target = crate::scale_probe::ProbeTarget::at(at);
-        match crate::scale_probe::probe_scale(target) {
-            Ok(scale) => scale.scale(),
-            Err(err) => {
-                let scale = self.rt().window().scale();
-                tracing::warn!(
-                    target: "Main",
-                    "no usable output for {target:?} ({err}); Wayland reports {scale}"
-                );
-                scale
-            }
-        }
+    fn display_scale(
+        &self,
+        at: Option<jfn_platform_abi::WindowPos>,
+    ) -> Result<jfn_platform_abi::Scale, PlatformError> {
+        crate::scale_probe::probe_scale(crate::scale_probe::ProbeTarget::at(at))
+            .map(crate::scale::Scale120::scale)
+            .map_err(|e| PlatformError::new("output scale probe", e))
     }
 
     // the compositor tells no client where its window is
@@ -280,38 +305,27 @@ impl Platform for WaylandPlatform {
         Ok(None)
     }
 
-    fn set_cursor(&self, shape: CursorShape) {
-        crate::input_lifecycle::set_cursor_active(self.rt(), shape);
+    fn set_cursor(&self, shape: CursorShape) -> Result<(), PlatformError> {
+        self.rt()
+            .input()
+            .map(|input| input.set_cursor(shape))
+            .ok_or_else(|| PlatformError::new("cursor", "the input thread is not running"))
     }
 
-    fn set_idle_inhibit(&self, level: IdleInhibitLevel) {
-        jfn_linux_util::idle_inhibit::set(level as u32);
+    fn set_idle_inhibit(&self, level: IdleInhibitLevel) -> Result<(), PlatformError> {
+        self.dbus
+            .inhibit(level)
+            .map_err(|e| PlatformError::new("idle inhibit", e))
     }
 
-    fn set_theme_color(&self, rgb: u32) {
-        let r = ((rgb >> 16) & 0xFF) as u8;
-        let g = ((rgb >> 8) & 0xFF) as u8;
-        let b = (rgb & 0xFF) as u8;
-
-        self.rt().root().set_background_color(r, g, b);
-
-        #[cfg(feature = "kde-palette")]
-        {
-            // hex string "#RRGGBB\0".
-            let mut hex: [u8; 8] = [0; 8];
-            hex[0] = b'#';
-            let hexdigit = |c: u8| if c < 10 { b'0' + c } else { b'a' + (c - 10) };
-            hex[1] = hexdigit((r >> 4) & 0xF);
-            hex[2] = hexdigit(r & 0xF);
-            hex[3] = hexdigit((g >> 4) & 0xF);
-            hex[4] = hexdigit(g & 0xF);
-            hex[5] = hexdigit((b >> 4) & 0xF);
-            hex[6] = hexdigit(b & 0xF);
-            hex[7] = 0;
-            if let Ok(hex) = std::ffi::CStr::from_bytes_with_nul(&hex) {
-                crate::kde_palette::set_color(self.rt(), r, g, b, hex);
-            }
-        }
+    fn follow_theme_color(
+        &self,
+        _rt: &tokio::runtime::Handle,
+        mut theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+    ) -> Result<(), PlatformError> {
+        theme_color.mark_changed();
+        self.rt().root().follow_theme_color(theme_color);
+        Ok(())
     }
 
     fn window_decorations_supported(&self) -> bool {
@@ -322,10 +336,11 @@ impl Platform for WaylandPlatform {
         self.rt().root().effective_decorations()
     }
 
-    fn set_titlebar_present(&self, present: bool) {
-        if let Err(e) = self.rt().window().set_titlebar_present(self.rt(), present) {
-            tracing::error!(target: "Main", "titlebar presence: {e}; surfaces left unplaced");
-        }
+    fn set_titlebar_present(&self, present: bool) -> Result<(), PlatformError> {
+        self.rt()
+            .window()
+            .set_titlebar_present(self.rt(), present)
+            .map_err(|e| PlatformError::new("titlebar presence", e))
     }
 
     fn shared_texture_supported(&self) -> bool {
@@ -336,16 +351,18 @@ impl Platform for WaylandPlatform {
         self.shared_texture.store(false, Ordering::Release);
     }
 
-    fn clipboard_read_text_async(&self, on_done: OnText) {
+    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
         self.rt()
             .selections()
-            .read_text_async(crate::selection::Kind::Clipboard, on_done);
+            .read_text_async(crate::selection::Kind::Clipboard, on_done)
+            .map_err(|e| PlatformError::new("clipboard read", e))
     }
 
-    fn clipboard_write_text(&self, text: &str) {
+    fn clipboard_write_text(&self, text: &str) -> Result<(), PlatformError> {
         self.rt()
             .selections()
-            .write_text(crate::selection::Kind::Clipboard, text);
+            .write_text(crate::selection::Kind::Clipboard, text)
+            .map_err(|e| PlatformError::new("clipboard write", e))
     }
 
     fn primary_selection(&self) -> Option<&dyn jfn_platform_abi::PrimarySelection> {
@@ -362,27 +379,37 @@ impl Platform for WaylandPlatform {
         self.rt().selections().data_control_advertised()
     }
 
-    fn open_external_url(&self, url: &str) {
-        jfn_linux_util::open_url::open_with_wayland_display(
-            url,
-            self.rt().proxy().upstream_display_name(),
-        );
+    fn open_external_url(&self, url: &url::Url) -> Result<(), PlatformError> {
+        self.xdg_open
+            .open_with_wayland_display(url.as_str(), self.rt().proxy().upstream_display_name())
+            .map_err(|e| PlatformError::new("open URL", e))
     }
 
-    fn open_path(&self, path: &std::path::Path) {
-        jfn_linux_util::open_url::open_with_wayland_display(
-            &path.to_string_lossy(),
-            self.rt().proxy().upstream_display_name(),
-        );
+    fn open_path(&self, path: &std::path::Path) -> Result<(), PlatformError> {
+        self.xdg_open
+            .open_with_wayland_display(path, self.rt().proxy().upstream_display_name())
+            .map_err(|e| PlatformError::new("open path", e))
     }
 }
 
-/// Build a boxed Wayland platform. Called from jfn_app_main on Linux when
+/// Build a boxed Wayland platform. Called from `jfn_app_main` on Linux when
 /// the selected backend is Wayland.
 pub fn make_wayland_platform(
     paint_request: Option<WlPaintOverride>,
-) -> (Box<dyn Platform>, impl Future<Output = ()>) {
-    let platform = WaylandPlatform::new(paint_request);
+    playback: jfn_playback::CoordinatorHandle,
+    router: std::sync::Arc<jfn_input::Router>,
+    refresh: jfn_gpu_paint::DisplayRefresh,
+) -> (
+    Box<dyn Platform>,
+    impl Future<Output = Result<(), PlatformInitError>>,
+) {
+    let platform = WaylandPlatform::new(paint_request, playback, router, refresh);
     let runtime = platform.rt();
-    (Box::new(platform), runtime.decorations_probed())
+    let decorations_probed = async move {
+        runtime
+            .decorations_probed()
+            .await
+            .map_err(|e| PlatformInitError::backend("Wayland decoration probe", e))
+    };
+    (Box::new(platform), decorations_probed)
 }

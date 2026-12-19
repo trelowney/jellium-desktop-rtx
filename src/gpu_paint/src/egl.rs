@@ -11,6 +11,8 @@ use libloading::Library;
 /// `eglGetProcAddress` must all resolve at load time.
 pub type Egl = khronos_egl::DynamicInstance<khronos_egl::EGL1_4>;
 
+/// # Errors
+/// The reason, when `libEGL.so.1` cannot be loaded or lacks EGL 1.4.
 pub fn load() -> Result<Egl, String> {
     unsafe { Egl::load_required_from_filename("libEGL.so.1") }
         .map_err(|e| format!("libEGL not available: {e}"))
@@ -63,17 +65,19 @@ impl Drop for XConnection {
 }
 
 /// The EGL display of the X server `DISPLAY` names, initialised on a
-/// connection it owns. Dropping it terminates the EGL display, then closes
-/// the connection.
+/// connection it owns. [`X11Display::close`] terminates the EGL display, then
+/// closes the connection.
 pub struct X11Display<'egl> {
     egl: &'egl Egl,
     display: Display,
     version: (Int, Int),
-    // Dropped after `Drop::drop` has terminated the EGL display on it.
-    _connection: XConnection,
+    connection: XConnection,
 }
 
 impl<'egl> X11Display<'egl> {
+    /// # Errors
+    /// The reason, when the X server cannot be reached or its EGL display
+    /// cannot be obtained or initialised.
     pub fn open(egl: &'egl Egl) -> Result<Self, String> {
         let connection = XConnection::open()?;
 
@@ -101,29 +105,35 @@ impl<'egl> X11Display<'egl> {
             egl,
             display,
             version,
-            _connection: connection,
+            connection,
         })
     }
 
-    pub fn display(&self) -> Display {
+    #[must_use]
+    pub const fn display(&self) -> Display {
         self.display
     }
 
+    /// # Errors
+    /// The reason, when the EGL display cannot be terminated.
+    pub fn close(self) -> Result<(), String> {
+        let terminated = self
+            .egl
+            .terminate(self.display)
+            .map_err(|e| format!("eglTerminate on the X11 display failed: {e}"));
+        drop(self.connection);
+        terminated
+    }
+
     /// The EGL version the display initialised at, as `(major, minor)`.
-    pub fn version(&self) -> (Int, Int) {
+    #[must_use]
+    pub const fn version(&self) -> (Int, Int) {
         self.version
     }
 }
 
-impl Drop for X11Display<'_> {
-    fn drop(&mut self) {
-        if let Err(e) = self.egl.terminate(self.display) {
-            tracing::debug!("eglTerminate on the X11 display failed: {e}");
-        }
-    }
-}
-
 /// The path of the DRM render node behind `display`, when its EGL names one.
+#[must_use]
 pub fn render_node_path(egl: &Egl, display: Display) -> Option<CString> {
     let query_display_ptr = egl.get_proc_address("eglQueryDisplayAttribEXT")?;
     let query_device_str_ptr = egl.get_proc_address("eglQueryDeviceStringEXT")?;
@@ -133,7 +143,7 @@ pub fn render_node_path(egl: &Egl, display: Display) -> Option<CString> {
         unsafe { std::mem::transmute(query_device_str_ptr) };
 
     let mut device_attrib: isize = 0;
-    let ok = unsafe { query_display(display.as_ptr(), EGL_DEVICE_EXT, &mut device_attrib) };
+    let ok = unsafe { query_display(display.as_ptr(), EGL_DEVICE_EXT, &raw mut device_attrib) };
     if ok == 0 || device_attrib == 0 {
         return None;
     }
@@ -147,26 +157,20 @@ pub fn render_node_path(egl: &Egl, display: Display) -> Option<CString> {
 
 /// The DRM render node of the X display's EGL, as `(major, minor)`: the card
 /// that display's own buffers are allocated on. `None` when the display's EGL
-/// names no node, or cannot be asked.
-pub(crate) fn x11_render_node() -> Option<(i64, i64)> {
-    match x11_node() {
-        Ok(node) => node,
-        Err(msg) => {
-            tracing::warn!("x11 render node: {msg}");
-            None
-        }
-    }
-}
-
-fn x11_node() -> Result<Option<(i64, i64)>, String> {
+/// names no node.
+pub(crate) fn x11_render_node() -> Result<Option<(i64, i64)>, String> {
     let egl = load()?;
     let x11 = X11Display::open(&egl)?;
     let (major, minor) = x11.version();
     tracing::info!("x11 render node: asking the X11 EGL display ({major}.{minor})");
-    render_node_path(&egl, x11.display())
+    let node = render_node_path(&egl, x11.display())
         .as_deref()
         .map(node_major_minor)
-        .transpose()
+        .transpose();
+    let closed = x11.close();
+    let node = node?;
+    closed?;
+    Ok(node)
 }
 
 fn node_major_minor(path: &CStr) -> Result<(i64, i64), String> {
@@ -174,5 +178,7 @@ fn node_major_minor(path: &CStr) -> Result<(i64, i64), String> {
         nix::sys::stat::stat(path).map_err(|e| format!("stat {}: {e}", path.to_string_lossy()))?;
     let major = nix::sys::stat::major(st.st_rdev);
     let minor = nix::sys::stat::minor(st.st_rdev);
-    Ok((major as i64, minor as i64))
+    let major = i64::try_from(major).map_err(|e| format!("major {major}: {e}"))?;
+    let minor = i64::try_from(minor).map_err(|e| format!("minor {minor}: {e}"))?;
+    Ok((major, minor))
 }

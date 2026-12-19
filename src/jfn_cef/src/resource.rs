@@ -2,9 +2,15 @@
 //!
 //! Embedded resources are included at compile time from `src/web/*`.
 
+use crate::cef_bool::{CefBool, Handling, Refused};
+use crate::cef_object::CefObject;
+use crate::cef_string::{UrlError, userfree_to_string};
 use cef::*;
+use jfn_platform_abi::PlatformError;
+use jfn_playback::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use url::Url;
 
 // ---- embedded resources ----------------------------------------------------
 
@@ -25,7 +31,7 @@ macro_rules! embedded {
     };
 }
 
-// URL key is the path after the `app://` scheme (no leading slash).
+/// Served as `app://resources/<name>`.
 static RESOURCES: &[(&str, Embedded)] = &[
     embedded!("input-plugin.js", "application/javascript"),
     embedded!("mpv-audio-player.js", "application/javascript"),
@@ -36,140 +42,199 @@ static RESOURCES: &[(&str, Embedded)] = &[
     embedded!("select-menu.js", "application/javascript"),
 ];
 
-fn lookup(url_path: &str) -> Option<&'static Embedded> {
-    // URL key has the "resources/" prefix; strip it to match RESOURCES.
-    let name = url_path.strip_prefix("resources/")?;
-    RESOURCES.iter().find(|(n, _)| *n == name).map(|(_, r)| r)
+#[derive(Debug, thiserror::Error)]
+enum ResourceError {
+    #[error(transparent)]
+    Url(#[from] UrlError),
+    #[error("{0} is not embedded")]
+    NotEmbedded(Url),
+}
+
+impl Embedded {
+    fn named(url: Url) -> Result<&'static Self, ResourceError> {
+        RESOURCES
+            .iter()
+            .find(|(name, _)| {
+                url.host_str() == Some("resources")
+                    && url.path_segments().is_some_and(|path| path.eq([*name]))
+            })
+            .map(|(_, resource)| resource)
+            .ok_or(ResourceError::NotEmbedded(url))
+    }
 }
 
 // ---- SchemeHandlerFactory --------------------------------------------------
 
 #[derive(Clone)]
-pub(crate) struct JfnSchemeFactory;
+pub struct JfnSchemeFactoryBuilder {
+    shutdown: Shutdown,
+    cef: CefObject<cef::sys::_cef_scheme_handler_factory_t, Self>,
+}
 
-wrap_scheme_handler_factory! {
-    pub(crate) struct JfnSchemeFactoryBuilder { inner: JfnSchemeFactory, }
+impl cef::WrapSchemeHandlerFactory for JfnSchemeFactoryBuilder {
+    fn wrap_rc(
+        &mut self,
+        object: *mut cef::rc::RcImpl<cef::sys::_cef_scheme_handler_factory_t, Self>,
+    ) {
+        self.cef = object.into();
+    }
+}
 
-    impl SchemeHandlerFactory {
-        fn create(
-            &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
-            _scheme_name: Option<&CefString>,
-            request: Option<&mut Request>,
-        ) -> Option<ResourceHandler> {
-            let request = request?;
-            let url_uf = request.url();
-            let url = crate::cef_string::userfree_to_string(&url_uf);
+impl cef::rc::Rc for JfnSchemeFactoryBuilder {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
 
-            // Strip scheme prefix and query/fragment.
-            let after_scheme = url
-                .find("://")
-                .map(|p| &url[p + 3..])
-                .unwrap_or(&url);
-            let url_path = after_scheme
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .to_string();
-
-            let (bytes, mime): (Vec<u8>, &'static str) = if let Some(r) = lookup(&url_path) {
-                (r.bytes.to_vec(), r.mime)
-            } else {
-                jfn_logging::log(
-                    jfn_logging::Category::Resource,
-                    jfn_logging::Level::Warn,
-                    &format!("EmbeddedScheme not found: {url_path}"),
-                );
+impl cef::ImplSchemeHandlerFactory for JfnSchemeFactoryBuilder {
+    fn create(
+        &self,
+        _browser: Option<&mut Browser>,
+        _frame: Option<&mut Frame>,
+        _scheme_name: Option<&CefString>,
+        request: Option<&mut Request>,
+    ) -> Option<ResourceHandler> {
+        let request = request?;
+        let resource = userfree_to_string(&request.url())
+            .map_err(UrlError::from)
+            .and_then(|url| Ok(Url::parse(&url)?))
+            .map_err(ResourceError::from)
+            .and_then(Embedded::named);
+        let resource = match resource {
+            Ok(resource) => resource,
+            Err(e) => {
+                self.shutdown
+                    .report(&PlatformError::new("embedded resource", e));
                 return None;
-            };
+            }
+        };
 
-            Some(
-                JfnResourceHandlerBuilder::new(JfnResourceHandler {
-                    bytes: Arc::new(bytes),
-                    mime,
-                    offset: Arc::new(AtomicUsize::new(0)),
-                }),
-            )
-        }
+        Some(cef::ResourceHandler::new(JfnResourceHandlerBuilder {
+            inner: JfnResourceHandler {
+                resource,
+                offset: Arc::new(AtomicUsize::new(0)),
+            },
+            cef: CefObject::default(),
+        }))
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_scheme_handler_factory_t {
+        self.cef.raw()
     }
 }
 
 // ---- ResourceHandler -------------------------------------------------------
 
 #[derive(Clone)]
-pub(crate) struct JfnResourceHandler {
-    bytes: Arc<Vec<u8>>,
-    mime: &'static str,
+pub struct JfnResourceHandler {
+    resource: &'static Embedded,
     offset: Arc<AtomicUsize>,
 }
 
-wrap_resource_handler! {
-    pub(crate) struct JfnResourceHandlerBuilder { inner: JfnResourceHandler, }
+#[derive(Clone)]
+pub struct JfnResourceHandlerBuilder {
+    inner: JfnResourceHandler,
+    cef: CefObject<cef::sys::_cef_resource_handler_t, Self>,
+}
 
-    impl ResourceHandler {
-        fn open(
-            &self,
-            _request: Option<&mut Request>,
-            handle_request: Option<&mut ::std::os::raw::c_int>,
-            _callback: Option<&mut Callback>,
-        ) -> ::std::os::raw::c_int {
-            if let Some(h) = handle_request { *h = 1; }
-            1
-        }
+impl cef::WrapResourceHandler for JfnResourceHandlerBuilder {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_resource_handler_t, Self>) {
+        self.cef = object.into();
+    }
+}
 
-        fn response_headers(
-            &self,
-            response: Option<&mut Response>,
-            response_length: Option<&mut i64>,
-            _redirect_url: Option<&mut CefString>,
-        ) {
-            let len = self.inner.bytes.len() as i64;
-            if let Some(rsp) = response {
-                rsp.set_status(200);
-                rsp.set_status_text(Some(&CefString::from("OK")));
-                rsp.set_mime_type(Some(&CefString::from(self.inner.mime)));
-            }
-            if let Some(rl) = response_length { *rl = len; }
-        }
+impl cef::rc::Rc for JfnResourceHandlerBuilder {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
 
-        fn read(
-            &self,
-            data_out: *mut u8,
-            bytes_to_read: ::std::os::raw::c_int,
-            bytes_read: Option<&mut ::std::os::raw::c_int>,
-            _callback: Option<&mut ResourceReadCallback>,
-        ) -> ::std::os::raw::c_int {
-            let offset = self.inner.offset.load(Ordering::Relaxed);
-            let total = self.inner.bytes.len();
-            if offset >= total {
-                if let Some(br) = bytes_read { *br = 0; }
-                return 0;
-            }
-            let remaining = total - offset;
-            let n = remaining.min(bytes_to_read as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.inner.bytes.as_ptr().add(offset),
-                    data_out,
-                    n,
-                );
-            }
-            self.inner.offset.store(offset + n, Ordering::Relaxed);
-            if let Some(br) = bytes_read { *br = n as i32; }
-            1
+impl cef::ImplResourceHandler for JfnResourceHandlerBuilder {
+    fn open(
+        &self,
+        _request: Option<&mut Request>,
+        handle_request: Option<&mut ::std::os::raw::c_int>,
+        _callback: Option<&mut Callback>,
+    ) -> ::std::os::raw::c_int {
+        if let Some(h) = handle_request {
+            *h = CefBool::True.into();
         }
+        Handling::Handled.into()
+    }
+
+    fn response_headers(
+        &self,
+        response: Option<&mut Response>,
+        response_length: Option<&mut i64>,
+        _redirect_url: Option<&mut CefString>,
+    ) {
+        let len = i64::try_from(self.inner.resource.bytes.len()).unwrap_or(i64::MAX);
+        if let Some(rsp) = response {
+            rsp.set_status(200);
+            rsp.set_status_text(Some(&CefString::from("OK")));
+            rsp.set_mime_type(Some(&CefString::from(self.inner.resource.mime)));
+        }
+        if let Some(rl) = response_length {
+            *rl = len;
+        }
+    }
+
+    fn read(
+        &self,
+        data_out: *mut u8,
+        bytes_to_read: ::std::os::raw::c_int,
+        bytes_read: Option<&mut ::std::os::raw::c_int>,
+        _callback: Option<&mut ResourceReadCallback>,
+    ) -> ::std::os::raw::c_int {
+        let offset = self.inner.offset.load(Ordering::Relaxed);
+        let total = self.inner.resource.bytes.len();
+        if offset >= total {
+            if let Some(br) = bytes_read {
+                *br = 0;
+            }
+            return CefBool::False.into();
+        }
+        let remaining = total - offset;
+        let n = remaining.min(usize::try_from(bytes_to_read).unwrap_or(0));
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.inner.resource.bytes.as_ptr().add(offset),
+                data_out,
+                n,
+            );
+        }
+        self.inner.offset.store(offset + n, Ordering::Relaxed);
+        if let Some(br) = bytes_read {
+            *br = i32::try_from(n).unwrap_or(i32::MAX);
+        }
+        CefBool::True.into()
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_resource_handler_t {
+        self.cef.raw()
     }
 }
 
 // ---- registration ----------------------------------------------------------
 
-pub(crate) fn register() {
+#[derive(Debug, thiserror::Error)]
+#[error("CEF refused the app:// scheme handler")]
+pub struct SchemeRefused;
+
+pub fn register(shutdown: Shutdown) -> Result<(), SchemeRefused> {
     let scheme = CefString::from("app");
     let domain = CefString::from("");
-    register_scheme_handler_factory(
+    let registered = register_scheme_handler_factory(
         Some(&scheme),
         Some(&domain),
-        Some(&mut JfnSchemeFactoryBuilder::new(JfnSchemeFactory)),
+        Some(&mut cef::SchemeHandlerFactory::new(
+            JfnSchemeFactoryBuilder {
+                shutdown,
+                cef: CefObject::default(),
+            },
+        )),
     );
+    CefBool::from(registered)
+        .accepted()
+        .map_err(|Refused| SchemeRefused)
 }

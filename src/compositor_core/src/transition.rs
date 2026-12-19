@@ -37,17 +37,17 @@ impl TransitionGate {
     }
 
     #[must_use]
-    pub fn in_transition(&self) -> bool {
+    pub const fn in_transition(&self) -> bool {
         self.in_transition
     }
 
     #[must_use]
-    pub fn expected(&self) -> Option<(i32, i32)> {
+    pub const fn expected(&self) -> Option<(i32, i32)> {
         self.expected
     }
 
     /// macOS: enter the transition without capturing a size.
-    pub fn begin(&mut self) {
+    pub const fn begin(&mut self) {
         self.in_transition = true;
     }
 
@@ -56,13 +56,13 @@ impl TransitionGate {
     /// resize has landed.
     ///
     /// [`main_present_decision`]: TransitionGate::main_present_decision
-    pub fn begin_capturing(&mut self, captured_phys: (i32, i32)) {
+    pub const fn begin_capturing(&mut self, captured_phys: (i32, i32)) {
         self.in_transition = true;
         self.captured = Some(captured_phys);
     }
 
     /// Clear all transition state.
-    pub fn end(&mut self) {
+    pub const fn end(&mut self) {
         self.in_transition = false;
         self.expected = None;
         self.captured = None;
@@ -83,7 +83,7 @@ impl TransitionGate {
 
     /// macOS present path: when a presented frame matches the expected
     /// post-transition size, clear the gate. Returns `true` if it just
-    /// cleared. Mirrors `macos_surface_present`'s clear-on-match: only fires
+    /// cleared. Backs the macOS `Compositor`'s clear-on-match: only fires
     /// when an expected size with a positive width has been armed.
     pub fn note_present_size(&mut self, size: (i32, i32)) -> bool {
         if let Some(exp) = self.expected

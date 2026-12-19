@@ -8,6 +8,32 @@
 
 use crate::sys;
 use std::ffi::CStr;
+use std::num::TryFromIntError;
+use std::os::raw::c_char;
+use std::str::Utf8Error;
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DecodeError {
+    #[error("mpv text: {0}")]
+    Text(#[from] Utf8Error),
+    #[error("mpv list length: {0}")]
+    Length(#[from] TryFromIntError),
+    #[error("mpv's {0} is not a list of names")]
+    NotNames(&'static str),
+    #[error("mpv sent a value of the unsupported format {0}")]
+    UnsupportedFormat(i64),
+}
+
+/// Copy a C string from libmpv; a null one is empty.
+///
+/// # Safety
+/// `text` must be null or point to a NUL-terminated string.
+pub unsafe fn text_from_raw(text: *const c_char) -> Result<String, Utf8Error> {
+    if text.is_null() {
+        return Ok(String::new());
+    }
+    Ok(unsafe { CStr::from_ptr(text) }.to_str()?.to_owned())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
@@ -31,114 +57,116 @@ impl Node {
     ///
     /// # Safety
     /// `raw` must point to a valid `mpv_node` as produced by libmpv.
-    pub unsafe fn from_raw(raw: *const sys::mpv_node) -> Self {
+    ///
+    /// # Errors
+    /// Fails when a string in the tree is not UTF-8 or a list length is
+    /// negative, or a value has a format mpv defines no node for.
+    pub unsafe fn from_raw(raw: *const sys::mpv_node) -> Result<Self, DecodeError> {
         if raw.is_null() {
-            return Node::None;
+            return Ok(Self::None);
         }
         let raw = unsafe { &*raw };
-        match raw.format {
-            sys::mpv_format::MPV_FORMAT_NONE => Node::None,
+        Ok(match raw.format {
             sys::mpv_format::MPV_FORMAT_STRING => {
-                let s = unsafe { raw.u.string };
-                if s.is_null() {
-                    Node::String(String::new())
-                } else {
-                    Node::String(unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
-                }
+                Self::String(unsafe { text_from_raw(raw.u.string) }?)
             }
-            sys::mpv_format::MPV_FORMAT_FLAG => Node::Flag(unsafe { raw.u.flag } != 0),
-            sys::mpv_format::MPV_FORMAT_INT64 => Node::Int(unsafe { raw.u.int64 }),
-            sys::mpv_format::MPV_FORMAT_DOUBLE => Node::Double(unsafe { raw.u.double_ }),
+            sys::mpv_format::MPV_FORMAT_FLAG => Self::Flag(unsafe { raw.u.flag } != 0),
+            sys::mpv_format::MPV_FORMAT_INT64 => Self::Int(unsafe { raw.u.int64 }),
+            sys::mpv_format::MPV_FORMAT_DOUBLE => Self::Double(unsafe { raw.u.double_ }),
             sys::mpv_format::MPV_FORMAT_NODE_ARRAY => unsafe {
                 let list = raw.u.list;
                 if list.is_null() {
-                    return Node::Array(Vec::new());
+                    return Ok(Self::Array(Vec::new()));
                 }
                 let l = &*list;
-                let mut out = Vec::with_capacity(l.num.max(0) as usize);
-                for i in 0..l.num {
-                    let v = l.values.add(i as usize);
-                    out.push(Node::from_raw(v));
+                let len = usize::try_from(l.num)?;
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let v = l.values.add(i);
+                    out.push(Self::from_raw(v)?);
                 }
-                Node::Array(out)
+                Self::Array(out)
             },
             sys::mpv_format::MPV_FORMAT_NODE_MAP => unsafe {
                 let list = raw.u.list;
                 if list.is_null() {
-                    return Node::Map(Vec::new());
+                    return Ok(Self::Map(Vec::new()));
                 }
                 let l = &*list;
-                let mut out = Vec::with_capacity(l.num.max(0) as usize);
-                for i in 0..l.num {
-                    let k = *l.keys.add(i as usize);
-                    let key = if k.is_null() {
-                        String::new()
-                    } else {
-                        CStr::from_ptr(k).to_string_lossy().into_owned()
-                    };
-                    let v = l.values.add(i as usize);
-                    out.push((key, Node::from_raw(v)));
+                let len = usize::try_from(l.num)?;
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let key = text_from_raw(*l.keys.add(i))?;
+                    let v = l.values.add(i);
+                    out.push((key, Self::from_raw(v)?));
                 }
-                Node::Map(out)
+                Self::Map(out)
             },
             sys::mpv_format::MPV_FORMAT_BYTE_ARRAY => unsafe {
                 let ba = raw.u.ba;
                 if ba.is_null() {
-                    return Node::ByteArray(Vec::new());
+                    return Ok(Self::ByteArray(Vec::new()));
                 }
                 let b = &*ba;
                 if b.data.is_null() || b.size == 0 {
-                    return Node::ByteArray(Vec::new());
+                    return Ok(Self::ByteArray(Vec::new()));
                 }
                 let slice = std::slice::from_raw_parts(b.data as *const u8, b.size);
-                Node::ByteArray(slice.to_vec())
+                Self::ByteArray(slice.to_vec())
             },
-            _ => Node::None,
-        }
+            sys::mpv_format::MPV_FORMAT_NONE => Self::None,
+            other => return Err(DecodeError::UnsupportedFormat(i64::from(other))),
+        })
     }
 
+    #[must_use]
     pub fn as_str(&self) -> Option<&str> {
-        if let Node::String(s) = self {
+        if let Self::String(s) = self {
             Some(s)
         } else {
             None
         }
     }
 
-    pub fn as_int(&self) -> Option<i64> {
-        if let Node::Int(v) = self {
+    #[must_use]
+    pub const fn as_int(&self) -> Option<i64> {
+        if let Self::Int(v) = self {
             Some(*v)
         } else {
             None
         }
     }
 
-    pub fn as_double(&self) -> Option<f64> {
-        if let Node::Double(v) = self {
+    #[must_use]
+    pub const fn as_double(&self) -> Option<f64> {
+        if let Self::Double(v) = self {
             Some(*v)
         } else {
             None
         }
     }
 
-    pub fn as_flag(&self) -> Option<bool> {
-        if let Node::Flag(v) = self {
+    #[must_use]
+    pub const fn as_flag(&self) -> Option<bool> {
+        if let Self::Flag(v) = self {
             Some(*v)
         } else {
             None
         }
     }
 
-    pub fn as_array(&self) -> Option<&NodeArray> {
-        if let Node::Array(a) = self {
+    #[must_use]
+    pub const fn as_array(&self) -> Option<&NodeArray> {
+        if let Self::Array(a) = self {
             Some(a)
         } else {
             None
         }
     }
 
-    pub fn as_map(&self) -> Option<&NodeMap> {
-        if let Node::Map(m) = self {
+    #[must_use]
+    pub const fn as_map(&self) -> Option<&NodeMap> {
+        if let Self::Map(m) = self {
             Some(m)
         } else {
             None
@@ -146,7 +174,8 @@ impl Node {
     }
 
     /// Lookup a key in a `Node::Map`. Returns `None` for non-maps or missing keys.
-    pub fn get(&self, key: &str) -> Option<&Node> {
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Self> {
         self.as_map()?
             .iter()
             .find(|(k, _)| k == key)
@@ -183,36 +212,45 @@ mod tests {
     fn raw_flag(v: bool) -> sys::mpv_node {
         let mut n = raw_none();
         n.format = sys::mpv_format::MPV_FORMAT_FLAG;
-        n.u.flag = if v { 1 } else { 0 };
+        n.u.flag = i32::from(v);
         n
     }
 
     #[test]
     fn null_pointer_decodes_to_none() {
         let n = unsafe { Node::from_raw(std::ptr::null()) };
-        assert_eq!(n, Node::None);
+        assert_eq!(n, Ok(Node::None));
     }
 
     #[test]
     fn scalar_formats_round_trip() {
         let n = raw_int(42);
-        assert_eq!(unsafe { Node::from_raw(&n) }, Node::Int(42));
+        assert_eq!(unsafe { Node::from_raw(&raw const n) }, Ok(Node::Int(42)));
         let n = raw_double(2.5);
-        assert_eq!(unsafe { Node::from_raw(&n) }, Node::Double(2.5));
+        assert_eq!(
+            unsafe { Node::from_raw(&raw const n) },
+            Ok(Node::Double(2.5))
+        );
         let n = raw_flag(true);
-        assert_eq!(unsafe { Node::from_raw(&n) }, Node::Flag(true));
+        assert_eq!(
+            unsafe { Node::from_raw(&raw const n) },
+            Ok(Node::Flag(true))
+        );
         let n = raw_flag(false);
-        assert_eq!(unsafe { Node::from_raw(&n) }, Node::Flag(false));
+        assert_eq!(
+            unsafe { Node::from_raw(&raw const n) },
+            Ok(Node::Flag(false))
+        );
     }
 
     #[test]
-    fn map_decodes_keys_and_values() -> Result<(), std::ffi::NulError> {
+    fn map_decodes_keys_and_values() -> Result<(), Box<dyn std::error::Error>> {
         // { "w": 1920, "h": 1080 }
         let mut values = vec![raw_int(1920), raw_int(1080)];
         let key_w = CString::new("w")?;
         let key_h = CString::new("h")?;
         let mut keys: Vec<*mut std::os::raw::c_char> =
-            vec![key_w.as_ptr() as *mut _, key_h.as_ptr() as *mut _];
+            vec![key_w.as_ptr().cast_mut(), key_h.as_ptr().cast_mut()];
         let list = sys::mpv_node_list {
             num: 2,
             values: values.as_mut_ptr(),
@@ -220,11 +258,11 @@ mod tests {
         };
         let mut root = raw_none();
         root.format = sys::mpv_format::MPV_FORMAT_NODE_MAP;
-        root.u.list = &list as *const _ as *mut _;
+        root.u.list = (&raw const list).cast_mut();
 
-        let n = unsafe { Node::from_raw(&root) };
-        assert_eq!(n.get("w").and_then(|v| v.as_int()), Some(1920));
-        assert_eq!(n.get("h").and_then(|v| v.as_int()), Some(1080));
+        let n = unsafe { Node::from_raw(&raw const root) }?;
+        assert_eq!(n.get("w").and_then(Node::as_int), Some(1920));
+        assert_eq!(n.get("h").and_then(Node::as_int), Some(1080));
         assert!(n.get("missing").is_none());
         Ok(())
     }
@@ -239,9 +277,9 @@ mod tests {
         };
         let mut root = raw_none();
         root.format = sys::mpv_format::MPV_FORMAT_NODE_ARRAY;
-        root.u.list = &list as *const _ as *mut _;
+        root.u.list = (&raw const list).cast_mut();
 
-        let n = unsafe { Node::from_raw(&root) };
+        let n = unsafe { Node::from_raw(&raw const root) }?;
         let arr = n.as_array().ok_or("expected array")?;
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0].as_int(), Some(1));
@@ -258,8 +296,8 @@ mod tests {
         };
         let mut root = raw_none();
         root.format = sys::mpv_format::MPV_FORMAT_NODE_ARRAY;
-        root.u.list = &list as *const _ as *mut _;
-        let n = unsafe { Node::from_raw(&root) };
-        assert_eq!(n.as_array().map(|a| a.len()), Some(0));
+        root.u.list = (&raw const list).cast_mut();
+        let n = unsafe { Node::from_raw(&raw const root) };
+        assert_eq!(n, Ok(Node::Array(Vec::new())));
     }
 }

@@ -15,6 +15,8 @@ pub struct Command {
 }
 
 impl Command {
+    /// # Errors
+    /// [`NulError`] when an argument contains a NUL byte.
     pub fn new<I, S>(args: I) -> Result<Self, NulError>
     where
         I: IntoIterator<Item = S>,
@@ -29,15 +31,18 @@ impl Command {
         Ok(Self { storage, ptrs })
     }
 
-    pub fn as_ptr(&self) -> *mut *const c_char {
-        self.ptrs.as_ptr() as *mut _
+    #[must_use]
+    pub const fn as_ptr(&self) -> *mut *const c_char {
+        self.ptrs.as_ptr().cast_mut()
     }
 
-    pub fn len(&self) -> usize {
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.storage.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.storage.is_empty()
     }
 }

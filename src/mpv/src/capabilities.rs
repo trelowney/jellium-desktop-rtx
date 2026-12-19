@@ -11,11 +11,9 @@
 //! mpv routes all decoding through libavcodec, so the resulting codec set
 //! is identical to what mpv's `decoder-list` would report.
 
-use crate::handle::Handle;
-use crate::node::Node;
-use crate::sys;
+use crate::handle::{Handle, ReadError};
+use crate::node::{DecodeError, text_from_raw};
 use std::collections::HashSet;
-use std::ffi::CStr;
 
 #[allow(
     non_camel_case_types,
@@ -24,6 +22,11 @@ use std::ffi::CStr;
     dead_code
 )]
 mod avcodec_sys {
+    /// libavcodec's `enum AVCodecID`: a C enum, so 4 bytes on every target.
+    #[repr(transparent)]
+    #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+    pub struct AVCodecID(std::os::raw::c_uint);
+
     include!(concat!(env!("OUT_DIR"), "/avcodec_bindings.rs"));
 }
 
@@ -46,54 +49,34 @@ pub struct Capabilities {
     pub demuxers: Vec<String>,
 }
 
-pub fn query(handle: Option<&Handle>) -> Capabilities {
-    unsafe { query_raw(handle.map(|h| h.raw()).unwrap_or(std::ptr::null_mut())) }
-}
-
-/// Same as [`query`], but takes a raw `mpv_handle*` (non-owning). Used by
-/// the C FFI. `raw` may be NULL — in that case the demuxer list is empty.
+/// Reads `demuxer-lavf-list` synchronously; must not be called from an mpv
+/// event callback.
 ///
-/// # Safety
-/// `raw`, if non-NULL, must point to a live `mpv_handle` for the
-/// duration of the call. Reads `demuxer-lavf-list` via `mpv_get_property`.
-pub unsafe fn query_raw(raw: *mut sys::mpv_handle) -> Capabilities {
-    let mut caps = Capabilities {
-        decoders: enumerate_decoders(),
-        demuxers: Vec::new(),
-    };
-    if raw.is_null() {
-        return caps;
-    }
-    let name = c"demuxer-lavf-list";
-    let mut node: sys::mpv_node = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        sys::mpv_get_property(
-            raw,
-            name.as_ptr(),
-            sys::mpv_format::MPV_FORMAT_NODE,
-            &mut node as *mut _ as *mut std::os::raw::c_void,
-        )
-    };
-    if rc < 0 {
-        tracing::warn!(
-            target: "mpv",
-            "mpv_get_property(demuxer-lavf-list) failed: {}",
-            rc
-        );
-        return caps;
-    }
-    let owned = unsafe { Node::from_raw(&node) };
-    unsafe { sys::mpv_free_node_contents(&mut node) };
-    caps.demuxers = parse_string_list(&owned);
-    caps
+/// # Errors
+/// Fails when mpv does not report its demuxers, or when a name is not UTF-8.
+pub fn query(handle: &Handle) -> Result<Capabilities, ReadError> {
+    const DEMUXERS: &str = "demuxer-lavf-list";
+    let demuxers = handle.get_property_node(DEMUXERS)?;
+    Ok(Capabilities {
+        decoders: enumerate_decoders()?,
+        demuxers: demuxers
+            .as_array()
+            .and_then(|names| {
+                names
+                    .iter()
+                    .map(|name| name.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .ok_or(DecodeError::NotNames(DEMUXERS))?,
+    })
 }
 
-fn enumerate_decoders() -> Vec<Codec> {
+fn enumerate_decoders() -> Result<Vec<Codec>, DecodeError> {
     let mut out = Vec::new();
-    let mut seen: HashSet<i32> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut iter: *mut std::os::raw::c_void = std::ptr::null_mut();
     loop {
-        let codec = unsafe { avcodec_sys::av_codec_iterate(&mut iter) };
+        let codec = unsafe { avcodec_sys::av_codec_iterate(&raw mut iter) };
         if codec.is_null() {
             break;
         }
@@ -107,35 +90,13 @@ fn enumerate_decoders() -> Vec<Codec> {
             avcodec_sys::AVMediaType::AVMEDIA_TYPE_SUBTITLE => MediaKind::Subtitle,
             _ => continue,
         };
-        let id = codec_ref.id.0 as i32;
-        if !seen.insert(id) {
+        if !seen.insert(codec_ref.id) {
             continue;
         }
-        let name_ptr = unsafe { avcodec_sys::avcodec_get_name(codec_ref.id) };
-        if name_ptr.is_null() {
-            continue;
-        }
-        let name = unsafe { CStr::from_ptr(name_ptr) }
-            .to_string_lossy()
-            .into_owned();
-        if name.is_empty() {
-            continue;
-        }
+        let name = unsafe { text_from_raw(avcodec_sys::avcodec_get_name(codec_ref.id)) }?;
         out.push(Codec { name, kind });
     }
-    out
-}
-
-fn parse_string_list(root: &Node) -> Vec<String> {
-    let Some(arr) = root.as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|v| match v {
-            Node::String(s) if !s.is_empty() => Some(s.clone()),
-            _ => None,
-        })
-        .collect()
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -143,28 +104,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_string_list_skips_non_strings() {
-        let arr = Node::Array(vec![
-            Node::String("mp4".into()),
-            Node::Int(7),
-            Node::String("mkv".into()),
-            Node::None,
-            Node::String(String::new()),
-        ]);
-        assert_eq!(parse_string_list(&arr), vec!["mp4", "mkv"]);
-    }
-
-    #[test]
-    fn parse_string_list_rejects_non_array() {
-        assert!(parse_string_list(&Node::None).is_empty());
-        assert!(parse_string_list(&Node::Int(0)).is_empty());
-    }
-
-    #[test]
     fn enumerate_decoders_includes_h264_and_aac() {
         // Linked libavcodec must expose at least these two well-known
         // decoder ids under their generic names.
-        let codecs = enumerate_decoders();
+        let codecs = enumerate_decoders().expect("codec names are UTF-8");
         assert!(!codecs.is_empty(), "expected non-empty decoder list");
         let names: HashSet<&str> = codecs.iter().map(|c| c.name.as_str()).collect();
         assert!(names.contains("h264"), "missing h264 decoder");

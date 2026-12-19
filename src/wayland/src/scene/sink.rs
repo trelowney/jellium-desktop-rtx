@@ -22,7 +22,7 @@ impl SceneSink for RecordingSink {
     }
 }
 
-fn layer_ptr(id: LayerId) -> *mut PlatformSurface {
+const fn layer_ptr(id: LayerId) -> *mut PlatformSurface {
     id.0 as *mut PlatformSurface
 }
 
@@ -44,11 +44,11 @@ pub struct WlSink {
 }
 
 impl WlSink {
-    pub fn new(rt: &'static crate::runtime::WlRuntime) -> Self {
+    pub const fn new(rt: &'static crate::runtime::WlRuntime) -> Self {
         Self { rt }
     }
 
-    fn place_above(&mut self, layer: LayerId, below: LayerId) {
+    fn place_above(layer: LayerId, below: LayerId) {
         let p = layer_ptr(layer);
         if p.is_null() {
             return;
@@ -63,7 +63,7 @@ impl WlSink {
         }
     }
 
-    fn pin_video_bottom(&mut self) {
+    fn pin_video_bottom(&self) {
         self.rt.proxy().pin_video_bottom();
     }
 }
@@ -71,7 +71,7 @@ impl WlSink {
 impl SceneSink for WlSink {
     fn apply(&mut self, effect: &Effect) {
         match *effect {
-            Effect::PlaceAbove { layer, below } => self.place_above(layer, below),
+            Effect::PlaceAbove { layer, below } => Self::place_above(layer, below),
             Effect::PinVideoBottom => self.pin_video_bottom(),
             Effect::CommitParent => self.rt.root().request_present(),
         }

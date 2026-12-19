@@ -2,6 +2,7 @@
 name = "jfn-macos"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 
 [lib]
@@ -14,27 +15,30 @@ jfn-compositor-core = { path = "../compositor_core" }
 jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }
 jfn-logging = { path = "../logging" }
-jfn-macos-sink = { path = "../macos_sink" }
-jfn-mpv = { path = "../mpv" }
 jfn-playback = { path = "../playback" }
+block2 = "0.6"
 cef.workspace = true
 dispatch2.workspace = true
 libc.workspace = true
+libloading = "0.9"
 nix.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-foundation.workspace = true
 objc2-foundation.workspace = true
 objc2-io-kit.workspace = true
+objc2-media-player = "0.3"
 objc2-metal.workspace = true
 objc2-quartz-core.workspace = true
 
 [dependencies]
+jfn-color = { path = "../color" }
 jfn-platform-abi = { path = "../platform_abi" }
 parking_lot.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

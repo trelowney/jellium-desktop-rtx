@@ -9,7 +9,8 @@ pub struct OverlayState {
 }
 
 impl OverlayState {
-    pub fn new_mapped(parent_fullscreen: bool) -> Self {
+    #[must_use]
+    pub const fn new_mapped(parent_fullscreen: bool) -> Self {
         Self {
             mapped: true,
             unmanaged: parent_fullscreen,
@@ -27,7 +28,7 @@ pub struct Inputs {
     pub want_visible: bool,
     pub observed: Option<Geom>,
     /// The window's actual server map state, if known. Lets the FSM recover when
-    /// the WM withdraws (unmaps) the window during the override_redirect flip —
+    /// the WM withdraws (unmaps) the window during the `override_redirect` flip —
     /// we just re-map until it sticks (the WM withdraws only once).
     pub observed_mapped: Option<bool>,
 }
@@ -45,12 +46,8 @@ pub enum Effect {
     /// configure. The geometry thread is the sole sizer, so placement and size
     /// move together; emitted only when the observed rect differs (or a just-
     /// mapped overlay has no trustworthy sample), which keeps our own
-    /// ConfigureNotify from looping.
+    /// `ConfigureNotify` from looping.
     Place,
-}
-
-fn rect_differs(observed: Option<Geom>, geom: Geom) -> bool {
-    observed.is_none_or(|o| o != geom)
 }
 
 /// Re-derive this overlay's desired placement from `inputs` and emit the minimal
@@ -90,7 +87,7 @@ pub fn step(state: &mut OverlayState, inputs: &Inputs) -> Vec<Effect> {
         force = true;
     }
 
-    if force || rect_differs(inputs.observed, inputs.parent_geom) {
+    if force || inputs.observed.is_none_or(|o| o != inputs.parent_geom) {
         effects.push(Effect::Place);
     }
     effects

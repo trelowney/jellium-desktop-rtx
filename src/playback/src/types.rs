@@ -1,7 +1,8 @@
 //! Pure data types shared between the state machine and coordinator.
 //!
-//! These are internal Rust types. The FFI-facing shapes live in `ffi.rs`
-//! and are populated from these at sink-delivery time.
+//! These are internal Rust types.
+
+use jfn_mpv::api::TrackSelection;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
@@ -32,7 +33,8 @@ pub enum PlaybackPhase {
 
 impl PlaybackPhase {
     /// Whether media is loaded: every phase but `Stopped`.
-    pub fn is_active(self) -> bool {
+    #[must_use]
+    pub const fn is_active(self) -> bool {
         matches!(self, Self::Starting | Self::Playing | Self::Paused)
     }
 }
@@ -45,7 +47,7 @@ pub enum EndReason {
     Canceled = 2,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaMetadata {
     pub id: String,
     pub title: String,
@@ -59,10 +61,21 @@ pub struct MediaMetadata {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlaybackBufferedRange {
     pub start_ticks: i64,
     pub end_ticks: i64,
+}
+
+/// Whether the window is fullscreen, and when it is, the maximized state to
+/// restore on leaving it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScreenMode {
+    #[default]
+    Windowed,
+    Fullscreen {
+        was_maximized: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -76,8 +89,7 @@ pub struct PlaybackSnapshot {
     pub variant_switch_pending: bool,
     pub rate: f64,
     pub duration_us: i64,
-    pub fullscreen: bool,
-    pub maximized_before_fullscreen: bool,
+    pub screen: ScreenMode,
     pub display_hz: f64,
     pub buffered: Vec<PlaybackBufferedRange>,
 }
@@ -142,13 +154,15 @@ impl PlaybackEvent {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PlaybackActionKind {
-    ApplyPendingTrackSelectionAndPlay = 0,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebTransport {
+    Next,
+    Previous,
+    SeekToMs(i64),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PlaybackAction {
-    pub kind: PlaybackActionKind,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaybackAction {
+    ApplyTrackSelectionAndPlay(TrackSelection),
+    WebTransport(WebTransport),
 }

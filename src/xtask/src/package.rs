@@ -1,4 +1,6 @@
 use crate::{PackageArgs, install, version};
+#[cfg(not(unix))]
+use anyhow::bail;
 use anyhow::{Context, Result};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -38,7 +40,12 @@ pub fn run(args: &PackageArgs) -> Result<()> {
     let arch = current_arch();
     let name = format!("JelliumDesktop-{}-{}-{}", ver.full, TARGET.os_slug, arch);
     let out = dist.join(format!("{name}.{}", TARGET.ext));
-    let _ = std::fs::remove_file(&out);
+    match std::fs::remove_file(&out) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove_file {}", out.display()));
+        }
+        _ => {}
+    }
     write_archive(&prefix, &out)?;
     println!("Wrote {}", out.display());
     Ok(())
@@ -64,7 +71,7 @@ fn write_archive(prefix: &Path, out: &Path) -> Result<()> {
     }
 }
 
-fn current_arch() -> &'static str {
+const fn current_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         if cfg!(target_os = "windows") {
             "arm64"
@@ -88,7 +95,7 @@ fn tar_gz_dir(dir: &Path, out: &Path) -> Result<()> {
     let mut tar = tar::Builder::new(gz);
     tar.follow_symlinks(false);
     tar.append_dir_all(".", dir)?;
-    tar.finish()?;
+    tar.into_inner()?.finish()?.flush()?;
     Ok(())
 }
 
@@ -98,7 +105,7 @@ fn zip_dir(dir: &Path, out: &Path) -> Result<()> {
     let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     add_dir_to_zip(&mut zw, dir, Path::new(""), opts)?;
-    zw.finish()?;
+    zw.finish()?.flush()?;
     Ok(())
 }
 
@@ -108,7 +115,7 @@ fn zip_dir_with_root(parent: &Path, root_name: &str, out: &Path) -> Result<()> {
     let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     add_dir_to_zip(&mut zw, &parent.join(root_name), Path::new(root_name), opts)?;
-    zw.finish()?;
+    zw.finish()?.flush()?;
     Ok(())
 }
 
@@ -121,7 +128,8 @@ fn zip_datetime(mtime: std::time::SystemTime) -> Option<zip::DateTime> {
     let secs = mtime
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
-        .as_secs() as i64;
+        .as_secs()
+        .cast_signed();
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let hour = (tod / 3600) as u8;
@@ -132,7 +140,7 @@ fn zip_datetime(mtime: std::time::SystemTime) -> Option<zip::DateTime> {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097); // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let day = (doy - (153 * mp + 2) / 5 + 1) as u8; // [1, 31]
@@ -163,14 +171,11 @@ fn add_dir_to_zip<W: Write + Seek>(
         // fall back to the zip epoch (1980-01-01, shown as 1979-12-31 in some
         // timezones). symlink_metadata avoids following links; if the time can't
         // be represented we keep the default timestamp.
-        let opts = match std::fs::symlink_metadata(&path)
+        let opts = std::fs::symlink_metadata(&path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(zip_datetime)
-        {
-            Some(dt) => opts.last_modified_time(dt),
-            None => opts,
-        };
+            .map_or(opts, |modified| opts.last_modified_time(modified));
         if ft.is_dir() {
             zw.add_directory(format!("{name}/"), opts)?;
             add_dir_to_zip(zw, &path, &rel, opts)?;
@@ -184,10 +189,11 @@ fn add_dir_to_zip<W: Write + Seek>(
                 zw.add_symlink(name, target.to_string_lossy(), sym_opts)?;
             }
             #[cfg(not(unix))]
-            {
-                let _ = target;
-                zw.start_file(name, opts)?;
-            }
+            bail!(
+                "{} links to {}, and the archive holds no links",
+                path.display(),
+                target.display()
+            );
         } else {
             let mut f = File::open(&path)?;
             #[cfg(unix)]

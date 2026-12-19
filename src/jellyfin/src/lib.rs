@@ -1,4 +1,4 @@
-//! Jellyfin DeviceProfile JSON builder.
+//! Jellyfin `DeviceProfile` JSON builder.
 //!
 //! Jellyfin source pinned to commit 2c62d40 (matches the
 //! `third_party/jellyfin` submodule). Profile-vs-stream matching is
@@ -8,7 +8,7 @@
 //!
 //! Match logic:
 //!   <https://github.com/jellyfin/jellyfin/blob/2c62d40f0d13926874eef9118a95be0dcee4e659/MediaBrowser.Model/Extensions/ContainerHelper.cs#L82-L107>
-//! Subtitle match in StreamBuilder:
+//! Subtitle match in `StreamBuilder`:
 //!   <https://github.com/jellyfin/jellyfin/blob/2c62d40f0d13926874eef9118a95be0dcee4e659/MediaBrowser.Model/Dlna/StreamBuilder.cs#L1476>
 //! Container normalization at probe time (NormalizeFormat):
 //!   <https://github.com/jellyfin/jellyfin/blob/2c62d40f0d13926874eef9118a95be0dcee4e659/MediaBrowser.MediaEncoding/Probing/ProbeResultNormalizer.cs#L270-L315>
@@ -17,6 +17,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use url::{ParseError, Url};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum MediaKind {
@@ -73,9 +74,9 @@ const TRANSCODE_AUDIO_CODEC_MP4: &[&str] =
 const TRANSCODE_AUDIO_CODEC_TS: &[&str] = &["aac", "eac3", "ac3", "mp3"];
 
 /// Profile lists this client never populates; serializes as `[]`.
-type EmptyList = [(); 0];
+type EmptyList = &'static [()];
 
-const EMPTY_LIST: EmptyList = [];
+const EMPTY_LIST: EmptyList = &[];
 
 /// Jellyfin's `DlnaProfileType`.
 #[derive(Copy, Clone, Serialize)]
@@ -185,7 +186,9 @@ fn expand_with_renames(inputs: &[String], renames: &[(&'static str, &'static str
     out
 }
 
-/// Video codecs that are costly to decode in software. With "direct play
+/// Video codecs that are costly to decode in software.
+///
+/// With "direct play
 /// only hardware-decodable video" on, these stay in the profile only when the
 /// machine has a hardware decoder for them; everything older is cheap enough
 /// on the CPU and is kept as is.
@@ -220,13 +223,61 @@ fn preferred_csv(preferred: &[&str], available: &[String]) -> String {
         .join(",")
 }
 
-/// Build the DeviceProfile JSON.
+/// What the server should produce when a transcode is unavoidable. The order
+/// of each VideoCodec/AudioCodec CSV is the server's preference order.
+fn transcoding_profiles<'a>(
+    force_transcode: bool,
+    video_csv: &'a str,
+    audio_csv_mp4: &'a str,
+    audio_csv_ts: &'a str,
+) -> Vec<TranscodingProfile<'a>> {
+    let mut transcoding: Vec<TranscodingProfile> = vec![TranscodingProfile {
+        container: None,
+        profile_type: ProfileType::Audio,
+        protocol: None,
+        audio_codec: None,
+        video_codec: None,
+        max_audio_channels: None,
+    }];
+    if !force_transcode {
+        transcoding.push(TranscodingProfile {
+            container: Some(TRANSCODE_CONTAINER_MP4),
+            profile_type: ProfileType::Video,
+            protocol: Some(TRANSCODE_PROTOCOL),
+            audio_codec: Some(audio_csv_mp4),
+            video_codec: Some(video_csv),
+            max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
+        });
+    }
+    transcoding.push(TranscodingProfile {
+        container: Some(TRANSCODE_CONTAINER),
+        profile_type: ProfileType::Video,
+        protocol: Some(TRANSCODE_PROTOCOL),
+        audio_codec: Some(audio_csv_ts),
+        video_codec: Some(video_csv),
+        max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
+    });
+    transcoding.push(TranscodingProfile {
+        container: Some("jpeg"),
+        profile_type: ProfileType::Photo,
+        protocol: None,
+        audio_codec: None,
+        video_codec: None,
+        max_audio_channels: None,
+    });
+    transcoding
+}
+
+/// Build the `DeviceProfile` JSON.
 ///
 /// `transcode_bare_dolby_vision` makes the server transcode Dolby Vision video
 /// that has no fallback layer (profile 5, reported by the server as the
 /// `VideoRangeType` `DOVI`). Profiles 7 and 8 report their own range types and
 /// stay direct play. Use it on a video path that can't apply the Dolby Vision
 /// reshaping, where such a file would otherwise show green or purple.
+///
+/// # Errors
+/// Fails when the profile cannot be written as JSON.
 pub fn build_device_profile(
     decoders: &[Codec],
     demuxers: &[String],
@@ -234,7 +285,7 @@ pub fn build_device_profile(
     _app_version: &str,
     force_transcode: bool,
     transcode_bare_dolby_vision: bool,
-) -> String {
+) -> Result<String, serde_json::Error> {
     let mut video_codecs: Vec<String> = Vec::new();
     let mut audio_codecs: Vec<String> = Vec::new();
     let mut subtitle_codecs: Vec<String> = Vec::new();
@@ -246,15 +297,10 @@ pub fn build_device_profile(
         }
     }
 
-    let video_csv = if force_transcode {
-        String::new()
+    let (video_csv, audio_csv) = if force_transcode {
+        (String::new(), String::new())
     } else {
-        video_codecs.join(",")
-    };
-    let audio_csv = if force_transcode {
-        String::new()
-    } else {
-        audio_codecs.join(",")
+        (video_codecs.join(","), audio_codecs.join(","))
     };
 
     let containers = expand_with_renames(demuxers, CONTAINER_RENAMES);
@@ -301,55 +347,26 @@ pub fn build_device_profile(
     });
 
     // mpv handles both Embed and External natively, so no need to distinguish.
-    let mut sub_profiles: Vec<SubtitleProfile> = Vec::new();
-    for fmt in &subtitle_names {
-        sub_profiles.push(SubtitleProfile {
-            format: fmt,
-            method: SubtitleDeliveryMethod::Embed,
-        });
-        sub_profiles.push(SubtitleProfile {
-            format: fmt,
-            method: SubtitleDeliveryMethod::External,
-        });
-    }
+    let sub_profiles: Vec<SubtitleProfile> = subtitle_names
+        .iter()
+        .flat_map(|fmt| {
+            [
+                SubtitleDeliveryMethod::Embed,
+                SubtitleDeliveryMethod::External,
+            ]
+            .map(|method| SubtitleProfile {
+                format: fmt,
+                method,
+            })
+        })
+        .collect();
 
-    // TranscodingProfiles: describes what server should produce when a
-    // transcode is unavoidable. Order of VideoCodec/AudioCodec is the
-    // server's preference order.
-    let mut transcoding: Vec<TranscodingProfile> = vec![TranscodingProfile {
-        container: None,
-        profile_type: ProfileType::Audio,
-        protocol: None,
-        audio_codec: None,
-        video_codec: None,
-        max_audio_channels: None,
-    }];
-    if !force_transcode {
-        transcoding.push(TranscodingProfile {
-            container: Some(TRANSCODE_CONTAINER_MP4),
-            profile_type: ProfileType::Video,
-            protocol: Some(TRANSCODE_PROTOCOL),
-            audio_codec: Some(&transcode_audio_csv_mp4),
-            video_codec: Some(&transcode_video_csv),
-            max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
-        });
-    }
-    transcoding.push(TranscodingProfile {
-        container: Some(TRANSCODE_CONTAINER),
-        profile_type: ProfileType::Video,
-        protocol: Some(TRANSCODE_PROTOCOL),
-        audio_codec: Some(&transcode_audio_csv_ts),
-        video_codec: Some(&transcode_video_csv),
-        max_audio_channels: Some(TRANSCODE_MAX_AUDIO_CHANNELS),
-    });
-    transcoding.push(TranscodingProfile {
-        container: Some("jpeg"),
-        profile_type: ProfileType::Photo,
-        protocol: None,
-        audio_codec: None,
-        video_codec: None,
-        max_audio_channels: None,
-    });
+    let transcoding = transcoding_profiles(
+        force_transcode,
+        &transcode_video_csv,
+        &transcode_audio_csv_mp4,
+        &transcode_audio_csv_ts,
+    );
 
     // Under force_transcode nothing is direct played, so there's nothing to rule out.
     let mut codec_profiles = Vec::new();
@@ -378,81 +395,78 @@ pub fn build_device_profile(
         container_profiles: EMPTY_LIST,
         codec_profiles,
     };
-    serde_json::to_string(&profile).unwrap_or_default()
+    serde_json::to_string(&profile)
 }
 
-// ---- URL helpers ----
+// ---- Server URLs ----
 
-const SCHEME_SEPARATOR: &str = "://";
-const DEFAULT_SCHEME: &str = "http://";
+/// The path segment Jellyfin serves its web client under.
+const WEB_CLIENT_SEGMENT: &str = "web";
 
-/// Scheme prefixes normalized to lowercase; every other prefix passes through.
-const LOWERCASE_SCHEMES: [&str; 2] = ["http:", "https:"];
-
-const WEB_PATH_SEGMENT: &str = "/web";
-
-/// Trim surrounding whitespace, lowercase `Http:`/`Https:` scheme prefixes,
-/// and prepend `http://` when no scheme is present.
+/// Parses the server address a user typed; one without a scheme is taken as
+/// `http`.
 ///
-/// Non-ASCII input never panics: the prefix comparison is `get`-guarded.
-pub fn normalize_input(user_input: &str) -> String {
-    let trimmed = user_input.trim();
-    let cased = LOWERCASE_SCHEMES
+/// # Errors
+/// Fails when the address is not a URL.
+pub fn parse_server_address(typed: &str) -> Result<Url, ParseError> {
+    let typed = typed.trim();
+    match Url::parse(typed) {
+        Ok(url) if url.has_host() => Ok(url),
+        Ok(_) | Err(ParseError::RelativeUrlWithoutBase) => Url::parse(&format!("http://{typed}")),
+        Err(e) => Err(e),
+    }
+}
+
+/// The URL the Jellyfin server behind `page` is reached at: the path above
+/// its web client, or the root when `page` is outside the web client.
+#[must_use]
+pub fn server_base(page: &Url) -> Url {
+    let segments: Vec<&str> = page.path_segments().into_iter().flatten().collect();
+    let above_web_client = segments
         .iter()
-        .find(|scheme| {
-            trimmed
-                .get(..scheme.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-        })
-        .map_or_else(
-            || trimmed.to_string(),
-            |scheme| format!("{scheme}{}", &trimmed[scheme.len()..]),
-        );
-    if cased.contains(SCHEME_SEPARATOR) {
-        cased
-    } else {
-        format!("{DEFAULT_SCHEME}{cased}")
-    }
+        .rposition(|segment| segment.eq_ignore_ascii_case(WEB_CLIENT_SEGMENT))
+        .map_or(&[][..], |web| &segments[..web]);
+    let mut base = page.clone();
+    base.set_path(&above_web_client.join("/"));
+    base.set_query(None);
+    base.set_fragment(None);
+    base
 }
 
-/// Reduce a URL to its server base:
-///   - if the URL contains `/web` (case-insensitive) in its path, truncate
-///     at the last occurrence;
-///   - otherwise return the origin (everything up to the first `/` after
-///     `://`, or the whole string if there's no path).
+#[derive(Debug, thiserror::Error)]
+#[error("{0} cannot have a path")]
+pub struct NoPath(Url);
+
+/// Where the server at `base` describes itself without a login.
 ///
-/// The result is a prefix slice of `url`: no percent-encoding, no punycode,
-/// no default-port stripping, no case folding of host or path.
-pub fn extract_base_url(url: &str) -> &str {
-    let lower = url.to_ascii_lowercase();
-    if let Some(pos) = lower.rfind(WEB_PATH_SEGMENT) {
-        return &url[..pos];
-    }
-    let host_start = url
-        .find(SCHEME_SEPARATOR)
-        .map_or(0, |i| i + SCHEME_SEPARATOR.len());
-    let end = url[host_start..]
-        .find('/')
-        .map_or(url.len(), |rel| host_start + rel);
-    &url[..end]
+/// # Errors
+/// Fails when `base` is a URL that cannot have a path.
+pub fn public_info_url(base: &Url) -> Result<Url, NoPath> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| NoPath(base.clone()))?
+        .pop_if_empty()
+        .extend(["System", "Info", "Public"]);
+    Ok(url)
 }
 
 /// Whether `url` is a page of the server at `base`.
 ///
-/// `base` is canonical — the probe resolved it, including the path a
-/// subpath-hosted server sits under — so it is compared verbatim and never
-/// reduced again. The match ends on a path boundary, so
-/// `https://host/jellyfin2/web` is not a page of `https://host/jellyfin`, and a
-/// document with no base at all — `about:blank`, an empty URL, a
-/// `chrome-error:` page — is a page of nothing.
-pub fn is_page_of(base: &str, url: &str) -> bool {
-    if base.is_empty() {
-        return false;
-    }
-    let Some(rest) = url.strip_prefix(base) else {
+/// The match ends on a path boundary, so `https://host/jellyfin2/web` is not a
+/// page of `https://host/jellyfin`.
+#[must_use]
+pub fn is_page_of(base: &Url, url: &Url) -> bool {
+    let same_server = base.has_host()
+        && base.scheme() == url.scheme()
+        && base.host() == url.host()
+        && base.port() == url.port();
+    let (Some(base_path), Some(mut url_path)) = (base.path_segments(), url.path_segments()) else {
         return false;
     };
-    rest.is_empty() || rest.starts_with(['/', '?', '#'])
+    same_server
+        && base_path
+            .filter(|segment| !segment.is_empty())
+            .all(|segment| url_path.next() == Some(segment))
 }
 
 /// Validate that a Jellyfin `/System/Info/Public` response body is a JSON
@@ -464,8 +478,7 @@ pub fn is_valid_public_info(body: &[u8]) -> bool {
     let Some(o) = v.as_object() else { return false };
     o.get("Id")
         .and_then(Value::as_str)
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
+        .is_some_and(|s| !s.is_empty())
 }
 
 // ---- tests ----
@@ -490,7 +503,7 @@ mod tests {
 
     #[test]
     fn empty_capabilities_emits_photo_only_direct_play() -> TestResult {
-        let s = build_device_profile(&[], &[], "dev", "1.0", false, false);
+        let s = build_device_profile(&[], &[], "dev", "1.0", false, false)?;
         let v = parse(&s)?;
         let dp = v["DirectPlayProfiles"].as_array().ok_or("expected array")?;
         assert_eq!(dp.len(), 1);
@@ -504,7 +517,7 @@ mod tests {
             codec("h264", MediaKind::Video),
             codec("aac", MediaKind::Audio),
         ];
-        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", true, false);
+        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", true, false)?;
         let v = parse(&s)?;
         let dp = v["DirectPlayProfiles"].as_array().ok_or("expected array")?;
         let video = dp
@@ -531,7 +544,14 @@ mod tests {
     fn container_rename_expands_and_dedupes() -> TestResult {
         // Container CSV is only emitted when there are video/audio decoders.
         let decoders = vec![codec("h264", MediaKind::Video)];
-        let s = build_device_profile(&decoders, &["matroska,webm".into()], "dev", "1.0", false, false);
+        let s = build_device_profile(
+            &decoders,
+            &["matroska,webm".into()],
+            "dev",
+            "1.0",
+            false,
+            false,
+        )?;
         let v = parse(&s)?;
         let dp = v["DirectPlayProfiles"].as_array().ok_or("expected array")?;
         let video = dp
@@ -545,7 +565,7 @@ mod tests {
         assert!(parts.contains(&"mkv"));
         // No duplicates.
         let mut sorted = parts.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), parts.len());
         Ok(())
@@ -554,7 +574,7 @@ mod tests {
     #[test]
     fn subtitle_rename_emits_both_methods() -> TestResult {
         let decoders = vec![codec("subrip", MediaKind::Subtitle)];
-        let s = build_device_profile(&decoders, &[], "dev", "1.0", false, false);
+        let s = build_device_profile(&decoders, &[], "dev", "1.0", false, false)?;
         let v = parse(&s)?;
         let sp = v["SubtitleProfiles"].as_array().ok_or("expected array")?;
         let formats: Vec<&str> = sp
@@ -587,7 +607,7 @@ mod tests {
             codec("hevc", MediaKind::Video),
             codec("h264", MediaKind::Video),
         ];
-        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", false, false);
+        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", false, false)?;
         let v = parse(&s)?;
         let tp = v["TranscodingProfiles"]
             .as_array()
@@ -606,7 +626,7 @@ mod tests {
             codec("aac", MediaKind::Audio),
             codec("opus", MediaKind::Audio),
         ];
-        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", false, false);
+        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", false, false)?;
         let v = parse(&s)?;
         let tp = v["TranscodingProfiles"]
             .as_array()
@@ -620,222 +640,315 @@ mod tests {
     }
 
     #[test]
-    fn normalize_trims_whitespace() {
+    fn parse_server_address_trims_whitespace() {
         assert_eq!(
-            normalize_input("  http://example.com  "),
-            "http://example.com"
+            parse_server_address("  http://example.com  ")
+                .unwrap()
+                .as_str(),
+            "http://example.com/"
         );
-        assert_eq!(normalize_input("\thttps://host\n"), "https://host");
-    }
-
-    #[test]
-    fn normalize_lowercases_scheme() {
-        assert_eq!(normalize_input("HTTP://example.com"), "http://example.com");
         assert_eq!(
-            normalize_input("HTTPS://example.com"),
-            "https://example.com"
-        );
-        assert_eq!(normalize_input("Http://example.com"), "http://example.com");
-        assert_eq!(
-            normalize_input("Https://example.com"),
-            "https://example.com"
+            parse_server_address("\thttps://host\n").unwrap().as_str(),
+            "https://host/"
         );
     }
 
     #[test]
-    fn normalize_prepends_http_when_no_scheme() {
-        assert_eq!(normalize_input("example.com"), "http://example.com");
+    fn parse_server_address_lowercases_scheme() {
         assert_eq!(
-            normalize_input("example.com:8096"),
-            "http://example.com:8096"
+            parse_server_address("HTTP://example.com").unwrap().as_str(),
+            "http://example.com/"
         );
-        assert_eq!(normalize_input("192.168.1.10"), "http://192.168.1.10");
+        assert_eq!(
+            parse_server_address("HTTPS://example.com")
+                .unwrap()
+                .as_str(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            parse_server_address("Http://example.com").unwrap().as_str(),
+            "http://example.com/"
+        );
+        assert_eq!(
+            parse_server_address("Https://example.com")
+                .unwrap()
+                .as_str(),
+            "https://example.com/"
+        );
     }
 
     #[test]
-    fn normalize_trims_whitespace_before_prepending_scheme() {
+    fn parse_server_address_prepends_http_when_no_scheme() {
+        assert_eq!(
+            parse_server_address("example.com").unwrap().as_str(),
+            "http://example.com/"
+        );
+        assert_eq!(
+            parse_server_address("example.com:8096").unwrap().as_str(),
+            "http://example.com:8096/"
+        );
+        assert_eq!(
+            parse_server_address("192.168.1.10").unwrap().as_str(),
+            "http://192.168.1.10/"
+        );
+    }
+
+    #[test]
+    fn parse_server_address_trims_whitespace_before_prepending_scheme() {
         // Trim must happen first: otherwise a leading space would get trapped
         // between the prepended scheme and the host, producing "http:// host".
-        assert_eq!(normalize_input(" example.com"), "http://example.com");
-        assert_eq!(normalize_input("\texample.com\n"), "http://example.com");
-        assert_eq!(normalize_input("   example.com  "), "http://example.com");
+        assert_eq!(
+            parse_server_address(" example.com").unwrap().as_str(),
+            "http://example.com/"
+        );
+        assert_eq!(
+            parse_server_address("\texample.com\n").unwrap().as_str(),
+            "http://example.com/"
+        );
+        assert_eq!(
+            parse_server_address("   example.com  ").unwrap().as_str(),
+            "http://example.com/"
+        );
     }
 
     #[test]
-    fn normalize_leaves_well_formed_input_unchanged() {
-        assert_eq!(normalize_input("http://example.com"), "http://example.com");
+    fn parse_server_address_leaves_well_formed_input_unchanged() {
         assert_eq!(
-            normalize_input("https://example.com/jellyfin"),
+            parse_server_address("http://example.com").unwrap().as_str(),
+            "http://example.com/"
+        );
+        assert_eq!(
+            parse_server_address("https://example.com/jellyfin")
+                .unwrap()
+                .as_str(),
             "https://example.com/jellyfin"
         );
     }
 
     #[test]
-    fn normalize_passes_non_http_schemes_through() {
-        // Only Http:/Https: prefixes are touched; anything else passes through.
-        assert_eq!(normalize_input("FTP://example.com"), "FTP://example.com");
+    fn parse_server_address_passes_non_http_schemes_through() {
+        assert_eq!(
+            parse_server_address("FTP://example.com").unwrap().as_str(),
+            "ftp://example.com/"
+        );
     }
 
     #[test]
     fn a_subpath_hosted_servers_pages_are_its_own() {
-        let base = "https://host/jellyfin";
-        assert!(is_page_of(base, base));
-        assert!(is_page_of(base, "https://host/jellyfin/web/index.html"));
-        assert!(is_page_of(base, "https://host/jellyfin/web/#!/home.html"));
-        assert!(is_page_of(base, "https://host/jellyfin?foo=bar"));
+        let base = Url::parse("https://host/jellyfin").unwrap();
+        assert!(is_page_of(&base, &base));
+        assert!(is_page_of(
+            &base,
+            &Url::parse("https://host/jellyfin/web/index.html").unwrap()
+        ));
+        assert!(is_page_of(
+            &base,
+            &Url::parse("https://host/jellyfin/web/#!/home.html").unwrap()
+        ));
+        assert!(is_page_of(
+            &base,
+            &Url::parse("https://host/jellyfin?foo=bar").unwrap()
+        ));
     }
 
     #[test]
     fn a_root_hosted_servers_pages_are_its_own() {
-        let base = "https://host";
-        assert!(is_page_of(base, base));
-        assert!(is_page_of(base, "https://host/web/index.html"));
-        assert!(is_page_of(base, "https://host/"));
+        let base = Url::parse("https://host").unwrap();
+        assert!(is_page_of(&base, &base));
+        assert!(is_page_of(
+            &base,
+            &Url::parse("https://host/web/index.html").unwrap()
+        ));
+        assert!(is_page_of(&base, &Url::parse("https://host/").unwrap()));
     }
 
     #[test]
     fn a_sibling_path_is_not_a_page_of_the_base() {
-        let base = "https://host/jellyfin";
-        assert!(!is_page_of(base, "https://host/jellyfin2/web/index.html"));
-        assert!(!is_page_of(base, "https://other/jellyfin/web/index.html"));
-        assert!(!is_page_of(base, "https://host/web/index.html"));
+        let base = Url::parse("https://host/jellyfin").unwrap();
+        assert!(!is_page_of(
+            &base,
+            &Url::parse("https://host/jellyfin2/web/index.html").unwrap()
+        ));
+        assert!(!is_page_of(
+            &base,
+            &Url::parse("https://other/jellyfin/web/index.html").unwrap()
+        ));
+        assert!(!is_page_of(
+            &base,
+            &Url::parse("https://host/web/index.html").unwrap()
+        ));
     }
 
     #[test]
     fn a_blank_or_error_document_is_a_page_of_nothing() {
-        let base = "https://host/jellyfin";
-        assert!(!is_page_of(base, "about:blank"));
-        assert!(!is_page_of(base, ""));
-        assert!(!is_page_of(base, "chrome-error://chromewebdata/"));
-        assert!(!is_page_of("", "https://host/jellyfin/web/"));
+        let base = Url::parse("https://host/jellyfin").unwrap();
+        assert!(!is_page_of(&base, &Url::parse("about:blank").unwrap()));
+        assert!(!is_page_of(
+            &base,
+            &Url::parse("chrome-error://chromewebdata/").unwrap()
+        ));
+        assert!(!is_page_of(
+            &Url::parse("about:blank").unwrap(),
+            &Url::parse("https://host/jellyfin/web/").unwrap()
+        ));
     }
 
     #[test]
-    fn extract_base_truncates_at_web() {
+    fn server_base_truncates_at_web() {
         assert_eq!(
-            extract_base_url("https://host/web/index.html"),
-            "https://host"
+            server_base(&Url::parse("https://host/web/index.html").unwrap()).as_str(),
+            "https://host/"
         );
-        assert_eq!(extract_base_url("https://host/web"), "https://host");
+        assert_eq!(
+            server_base(&Url::parse("https://host/web").unwrap()).as_str(),
+            "https://host/"
+        );
     }
 
     #[test]
-    fn extract_base_preserves_prefix_before_web() {
+    fn server_base_preserves_prefix_before_web() {
         assert_eq!(
-            extract_base_url("https://host/jellyfin/web/index.html"),
+            server_base(&Url::parse("https://host/jellyfin/web/index.html").unwrap()).as_str(),
             "https://host/jellyfin"
         );
         assert_eq!(
-            extract_base_url("https://host:8096/jellyfin/web/"),
+            server_base(&Url::parse("https://host:8096/jellyfin/web/").unwrap()).as_str(),
             "https://host:8096/jellyfin"
         );
     }
 
     #[test]
-    fn extract_base_uses_last_web_when_multiple() {
+    fn server_base_uses_last_web_when_multiple() {
         assert_eq!(
-            extract_base_url("https://host/web/app/web/index.html"),
+            server_base(&Url::parse("https://host/web/app/web/index.html").unwrap()).as_str(),
             "https://host/web/app"
         );
     }
 
     #[test]
-    fn extract_base_case_insensitive_web() {
+    fn server_base_case_insensitive_web() {
         assert_eq!(
-            extract_base_url("https://host/WEB/index.html"),
-            "https://host"
+            server_base(&Url::parse("https://host/WEB/index.html").unwrap()).as_str(),
+            "https://host/"
         );
         assert_eq!(
-            extract_base_url("https://host/Web/index.html"),
-            "https://host"
+            server_base(&Url::parse("https://host/Web/index.html").unwrap()).as_str(),
+            "https://host/"
         );
         assert_eq!(
-            extract_base_url("https://host/wEb/index.html"),
-            "https://host"
-        );
-    }
-
-    #[test]
-    fn extract_base_returns_origin_when_no_web() {
-        assert_eq!(extract_base_url("https://host/"), "https://host");
-        assert_eq!(extract_base_url("https://host"), "https://host");
-        assert_eq!(extract_base_url("https://host/foo"), "https://host");
-        assert_eq!(extract_base_url("http://host:8096/foo"), "http://host:8096");
-    }
-
-    #[test]
-    fn extract_base_handles_port_in_origin() {
-        assert_eq!(
-            extract_base_url("http://host:8096/web/index.html"),
-            "http://host:8096"
-        );
-        assert_eq!(
-            extract_base_url("http://localhost:8096/web/"),
-            "http://localhost:8096"
-        );
-        assert_eq!(
-            extract_base_url("http://192.168.1.100:8096/web/"),
-            "http://192.168.1.100:8096"
-        );
-        assert_eq!(
-            extract_base_url("http://[::1]:8096/web/"),
-            "http://[::1]:8096"
+            server_base(&Url::parse("https://host/wEb/index.html").unwrap()).as_str(),
+            "https://host/"
         );
     }
 
     #[test]
-    fn extract_base_strips_query_and_fragment_after_web() {
+    fn server_base_returns_origin_when_no_web() {
         assert_eq!(
-            extract_base_url("https://host/web/?foo=bar"),
-            "https://host"
+            server_base(&Url::parse("https://host/").unwrap()).as_str(),
+            "https://host/"
         );
         assert_eq!(
-            extract_base_url("https://host/web/#section"),
-            "https://host"
+            server_base(&Url::parse("https://host").unwrap()).as_str(),
+            "https://host/"
         );
         assert_eq!(
-            extract_base_url("https://host/jellyfin/web/?foo=bar#section"),
+            server_base(&Url::parse("https://host/foo").unwrap()).as_str(),
+            "https://host/"
+        );
+        assert_eq!(
+            server_base(&Url::parse("http://host:8096/foo").unwrap()).as_str(),
+            "http://host:8096/"
+        );
+    }
+
+    #[test]
+    fn server_base_handles_port_in_origin() {
+        assert_eq!(
+            server_base(&Url::parse("http://host:8096/web/index.html").unwrap()).as_str(),
+            "http://host:8096/"
+        );
+        assert_eq!(
+            server_base(&Url::parse("http://localhost:8096/web/").unwrap()).as_str(),
+            "http://localhost:8096/"
+        );
+        assert_eq!(
+            server_base(&Url::parse("http://192.168.1.100:8096/web/").unwrap()).as_str(),
+            "http://192.168.1.100:8096/"
+        );
+        assert_eq!(
+            server_base(&Url::parse("http://[::1]:8096/web/").unwrap()).as_str(),
+            "http://[::1]:8096/"
+        );
+    }
+
+    #[test]
+    fn server_base_strips_query_and_fragment_after_web() {
+        assert_eq!(
+            server_base(&Url::parse("https://host/web/?foo=bar").unwrap()).as_str(),
+            "https://host/"
+        );
+        assert_eq!(
+            server_base(&Url::parse("https://host/web/#section").unwrap()).as_str(),
+            "https://host/"
+        );
+        assert_eq!(
+            server_base(&Url::parse("https://host/jellyfin/web/?foo=bar#section").unwrap())
+                .as_str(),
             "https://host/jellyfin"
         );
     }
 
     #[test]
-    fn extract_base_treats_website_and_webdav_as_web_match() {
-        // Matches Qt behavior: substring match on "/web" does not distinguish
-        // these longer path segments. Locked in here so a future fix is deliberate.
-        assert_eq!(extract_base_url("https://host/website/"), "https://host");
-        assert_eq!(extract_base_url("https://host/webdav/"), "https://host");
+    fn server_base_tells_website_and_webdav_from_web() {
+        assert_eq!(
+            server_base(&Url::parse("https://host/jellyfin/website/").unwrap()).as_str(),
+            "https://host/"
+        );
+        assert_eq!(
+            server_base(&Url::parse("https://host/jellyfin/webdav/").unwrap()).as_str(),
+            "https://host/"
+        );
     }
 
     #[test]
-    fn extract_base_handles_degenerate_urls() {
-        assert_eq!(extract_base_url("https://"), "https://");
-        assert_eq!(extract_base_url("https:///web/"), "https://");
+    fn server_base_handles_degenerate_urls() {
+        assert_eq!(parse_server_address("https://"), Err(ParseError::EmptyHost));
+        assert_eq!(
+            server_base(&Url::parse("https:///web/").unwrap()).as_str(),
+            "https://web/"
+        );
     }
 
     #[test]
-    fn idn_hosts_survive_unchanged() {
+    fn idn_hosts_take_their_ascii_form() {
         assert_eq!(
-            normalize_input("http://example.みんな"),
-            "http://example.みんな"
+            parse_server_address("http://example.みんな")
+                .unwrap()
+                .as_str(),
+            "http://example.xn--q9jyb4c/"
         );
-        assert_eq!(normalize_input("example.みんな"), "http://example.みんな");
         assert_eq!(
-            normalize_input("  HTTPS://example.みんな/web "),
-            "https://example.みんな/web"
+            parse_server_address("example.みんな").unwrap().as_str(),
+            "http://example.xn--q9jyb4c/"
+        );
+        assert_eq!(
+            parse_server_address("  HTTPS://example.みんな/web ")
+                .unwrap()
+                .as_str(),
+            "https://example.xn--q9jyb4c/web"
         );
 
         assert_eq!(
-            extract_base_url("http://example.みんな/web/"),
-            "http://example.みんな"
+            server_base(&Url::parse("http://example.みんな/web/").unwrap()).as_str(),
+            "http://example.xn--q9jyb4c/"
         );
         assert_eq!(
-            extract_base_url("https://example.みんな/jellyfin/web"),
-            "https://example.みんな/jellyfin"
+            server_base(&Url::parse("https://example.みんな/jellyfin/web").unwrap()).as_str(),
+            "https://example.xn--q9jyb4c/jellyfin"
         );
         assert_eq!(
-            extract_base_url("http://example.みんな/"),
-            "http://example.みんな"
+            server_base(&Url::parse("http://example.みんな/").unwrap()).as_str(),
+            "http://example.xn--q9jyb4c/"
         );
     }
 
@@ -849,7 +962,7 @@ mod tests {
     fn public_info_rejects_empty_or_missing_id() {
         assert!(!is_valid_public_info(br#"{"Id":""}"#));
         assert!(!is_valid_public_info(br#"{"ServerName":"x"}"#));
-        assert!(!is_valid_public_info(br#"{}"#));
+        assert!(!is_valid_public_info(br"{}"));
     }
 
     #[test]
@@ -901,7 +1014,7 @@ mod tests {
     #[test]
     fn empty_capabilities_profile_is_byte_exact() {
         assert_eq!(
-            build_device_profile(&[], &[], "dev", "1.0", false, false),
+            build_device_profile(&[], &[], "dev", "1.0", false, false).unwrap(),
             EMPTY_PROFILE_JSON
         );
     }
@@ -910,7 +1023,15 @@ mod tests {
     fn typical_capabilities_profile_is_byte_exact() {
         let demuxers = vec!["matroska,webm".to_string(), "mpegts".to_string()];
         assert_eq!(
-            build_device_profile(&byte_exact_decoders(), &demuxers, "dev", "1.0", false, false),
+            build_device_profile(
+                &byte_exact_decoders(),
+                &demuxers,
+                "dev",
+                "1.0",
+                false,
+                false
+            )
+            .unwrap(),
             TYPICAL_PROFILE_JSON
         );
     }
@@ -919,7 +1040,8 @@ mod tests {
     fn forced_transcode_profile_is_byte_exact() {
         let demuxers = vec!["matroska".to_string()];
         assert_eq!(
-            build_device_profile(&byte_exact_decoders(), &demuxers, "dev", "1.0", true, false),
+            build_device_profile(&byte_exact_decoders(), &demuxers, "dev", "1.0", true, false)
+                .unwrap(),
             FORCED_TRANSCODE_PROFILE_JSON
         );
     }
@@ -943,7 +1065,8 @@ mod tests {
         let names: Vec<&str> = decoders.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["h264", "hevc", "mpeg2video", "aac"]);
 
-        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", false, false);
+        let s = build_device_profile(&decoders, &["matroska".into()], "dev", "1.0", false, false)
+            .expect("profile");
         let v: serde_json::Value = serde_json::from_str(&s).expect("valid json");
         let video = &v["DirectPlayProfiles"][0];
         assert_eq!(video["VideoCodec"], "h264,hevc,mpeg2video");
@@ -955,7 +1078,7 @@ mod tests {
 
     #[test]
     fn bare_dolby_vision_is_ruled_out_of_direct_play_on_request() -> TestResult {
-        let s = build_device_profile(&byte_exact_decoders(), &[], "dev", "1.0", false, true);
+        let s = build_device_profile(&byte_exact_decoders(), &[], "dev", "1.0", false, true)?;
         let v = parse(&s)?;
         let cp = v["CodecProfiles"].as_array().ok_or("expected array")?;
         assert_eq!(cp.len(), 1);
@@ -972,15 +1095,21 @@ mod tests {
 
     #[test]
     fn force_transcode_ignores_the_dolby_vision_condition() -> TestResult {
-        let s = build_device_profile(&byte_exact_decoders(), &[], "dev", "1.0", true, true);
+        let s = build_device_profile(&byte_exact_decoders(), &[], "dev", "1.0", true, true)?;
         let v = parse(&s)?;
         assert_eq!(v["CodecProfiles"], serde_json::json!([]));
         Ok(())
     }
 
     #[test]
-    fn normalize_survives_multibyte_char_across_scheme_prefix() {
-        assert_eq!(normalize_input("htt\u{2028}p"), "http://htt\u{2028}p");
-        assert_eq!(normalize_input("みんな"), "http://みんな");
+    fn parse_server_address_survives_multibyte_char_across_scheme_prefix() {
+        assert_eq!(
+            parse_server_address("htt\u{2028}p"),
+            Err(ParseError::IdnaError)
+        );
+        assert_eq!(
+            parse_server_address("みんな").unwrap().as_str(),
+            "http://xn--q9jyb4c/"
+        );
     }
 }

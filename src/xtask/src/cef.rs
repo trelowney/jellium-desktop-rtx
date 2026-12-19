@@ -40,11 +40,11 @@ pub fn ensure(root: &Path) -> Result<PathBuf> {
     Ok(cef_dir)
 }
 
-pub fn discover(external: &Option<PathBuf>) -> Result<Cef> {
+pub fn discover(external: Option<&PathBuf>) -> Result<Cef> {
     let version = version::cef_package_version()?;
     let root = match external {
-        Some(dir) => dir.clone(),
-        None => paths::cef_cache_dir(),
+        Some(root) => root.clone(),
+        None => paths::cef_cache_dir()?,
     };
     let dir = ensure(&root)?;
     if !dir.exists() {
@@ -63,10 +63,17 @@ pub fn explicit(dir: &Path) -> Result<Cef> {
     if !dir.exists() {
         bail!("--cef-path {} does not exist", dir.display());
     }
-    let link_dir = std::fs::canonicalize(dir.join("libcef.so"))
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| dir.to_path_buf());
+    let link_dir = if cfg!(target_os = "linux") {
+        let library = dir.join("libcef.so");
+        let library = std::fs::canonicalize(&library)
+            .with_context(|| format!("locate {}", library.display()))?;
+        library
+            .parent()
+            .with_context(|| format!("{} has no parent directory", library.display()))?
+            .to_path_buf()
+    } else {
+        dir.to_path_buf()
+    };
     Ok(Cef {
         dir: link_dir,
         root: dir.to_path_buf(),

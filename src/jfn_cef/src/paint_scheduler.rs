@@ -1,9 +1,10 @@
-use cef::rc::Rc;
+use crate::cef_object::CefObject;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
-use cef::{CefString, Frame, ImplFrame, ImplTask, Task, WrapTask, wrap_task};
+use cef::{CefString, Frame, ImplFrame};
+use jfn_platform_abi::PlatformError;
 
 use crate::client::{Inner, now_ns};
 use crate::frame_rate::FrameRate;
@@ -19,7 +20,7 @@ const SKIP_PAINTS_AFTER_RESIZE: i32 = 1;
 
 // After each window resize, keep producing compositor frames until
 // `CefLayer::noteStableSize` calls `window.__cefStopRaf`.
-const JS_PAINT_NUDGE: &str = r#"
+const JS_PAINT_NUDGE: &str = r"
 (function () {
     console.debug('CEF paint nudge installed');
     var running = false;
@@ -41,7 +42,7 @@ const JS_PAINT_NUDGE: &str = r#"
     });
     window.__cefStopRaf = function () { stop = true; };
 })();
-"#;
+";
 
 struct PaintState {
     /// The rate the boost displaced; `None` while no boost is live.
@@ -57,7 +58,7 @@ struct PaintState {
 }
 
 impl PaintState {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             saved_frame_rate: Mutex::new(None),
             resize_gen: AtomicU64::new(0),
@@ -103,26 +104,26 @@ impl PaintState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PaintMode {
+pub struct PaintMode {
     shared_textures: bool,
 }
 
 impl PaintMode {
-    pub(crate) fn new(shared_textures: bool) -> Self {
+    pub(crate) const fn new(shared_textures: bool) -> Self {
         Self { shared_textures }
     }
 
-    pub(crate) fn shared_textures(&self) -> bool {
+    pub(crate) const fn shared_textures(self) -> bool {
         self.shared_textures
     }
 
-    pub(crate) fn make_scheduler(&self) -> PaintScheduler {
+    pub(crate) fn make_scheduler(self) -> PaintScheduler {
         PaintScheduler::new(self.shared_textures)
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct PaintScheduler {
+pub struct PaintScheduler {
     mode: Arc<dyn PaintSchedulerMode>,
 }
 
@@ -276,7 +277,13 @@ fn start_invalidate_loop(
     let next = Arc::clone(inner);
     let posted = inner
         .session
-        .dispatch(|| post_ui(&mut KickTask::new(scheduler, next)))
+        .dispatch(|| {
+            post_ui(&mut cef::Task::new(KickTask {
+                scheduler,
+                inner: next,
+                cef: CefObject::default(),
+            }))
+        })
         .unwrap_or(Ok(()));
     if posted.is_err() {
         stop_invalidate(state, inner);
@@ -337,8 +344,11 @@ fn active_invalidate_tick(
     }
     if inner.browser_alive() {
         inner.invalidate_view();
-        let external_bf = jfn_platform_abi::try_lease()
-            .is_some_and(|p| p.cef_host().is_some_and(|h| h.external_begin_frame()));
+        let external_bf = inner
+            .surface()
+            .platform()
+            .cef_host()
+            .is_some_and(jfn_platform_abi::CefHost::external_begin_frame);
         if external_bf {
             inner.send_external_begin_frame();
         }
@@ -346,15 +356,24 @@ fn active_invalidate_tick(
     // The loop ticks at the display's own refresh; a display that reports none
     // spaces nothing, so the loop stops rather than run at a rate this process
     // invented.
-    let Some(period) = jfn_gpu_paint::refresh_interval() else {
+    let Some(period) = inner.display().interval() else {
         stop_invalidate(state, inner);
         return Ok(());
     };
-    let delay_ms = (period.as_millis() as i64).max(1);
+    let delay_ms = i64::try_from(period.as_millis()).unwrap_or(i64::MAX).max(1);
     let next = Arc::clone(inner);
     let posted = inner
         .session
-        .dispatch(|| post_ui_delayed(&mut TickTask::new(scheduler, next), delay_ms))
+        .dispatch(|| {
+            post_ui_delayed(
+                &mut cef::Task::new(TickTask {
+                    scheduler,
+                    inner: next,
+                    cef: CefObject::default(),
+                }),
+                delay_ms,
+            )
+        })
         .unwrap_or(Ok(()));
     if posted.is_err() {
         stop_invalidate(state, inner);
@@ -363,7 +382,7 @@ fn active_invalidate_tick(
 }
 
 /// What the scheduler decided about one produced frame.
-pub(crate) enum Verdict {
+pub enum Verdict {
     Present,
     /// The frame is elided; the producer named here owes the successor.
     Supersede,
@@ -378,8 +397,8 @@ fn active_verdict(state: &PaintState, inner: &Inner) -> Verdict {
         // many times per second; resetting on every bump would keep
         // wiping the counter before any paint clears the skip threshold.
         let now_ns_val = now_ns();
-        let period_ns = jfn_gpu_paint::refresh_interval().map_or(i64::MAX, |period| {
-            period.as_nanos().min(i64::MAX as u128) as i64
+        let period_ns = inner.display().interval().map_or(i64::MAX, |period| {
+            i64::try_from(period.as_nanos()).unwrap_or(i64::MAX)
         });
         if now_ns_val - state.last_skip_reset_ns.load(Ordering::Acquire) >= period_ns {
             state
@@ -410,38 +429,137 @@ fn active_verdict(state: &PaintState, inner: &Inner) -> Verdict {
     verdict
 }
 
-wrap_task! {
-    struct KickTask {
-        scheduler: PaintScheduler,
-        inner: Arc<Inner>,
-    }
-    impl Task {
-        fn execute(&self) {
-            if let Some(Err(e)) = self.inner.session.dispatch(|| self.scheduler.kick_task(&self.inner)) {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("invalidate loop kick: {e}"),
-                );
-            }
+/// The producer of CEF's software frames.
+///
+/// CEF repaints a software view from inside `Invalidate`, so a frame refused
+/// during `OnPaint` that asked for its successor there would be refused again,
+/// one level deeper, until the stack ran out. The request goes through the UI
+/// thread's queue instead, one refresh interval later.
+pub struct SoftwareFrames(pub Arc<Inner>);
+
+impl jfn_platform_abi::FrameSource for SoftwareFrames {
+    fn request_frame(&self) {
+        let delay_ms = self.0.display().interval().map_or(0, |period| {
+            i64::try_from(period.as_millis()).unwrap_or(i64::MAX)
+        });
+        let posted = self.0.session.dispatch(|| {
+            post_ui_delayed(
+                &mut cef::Task::new(RepaintTask {
+                    inner: Arc::clone(&self.0),
+                    cef: CefObject::default(),
+                }),
+                delay_ms,
+            )
+        });
+        if let Some(Err(e)) = posted {
+            self.0
+                .surface()
+                .platform()
+                .failed(PlatformError::new("repaint request", e));
         }
     }
 }
 
-wrap_task! {
-    struct TickTask {
-        scheduler: PaintScheduler,
-        inner: Arc<Inner>,
+#[derive(Clone)]
+struct RepaintTask {
+    inner: Arc<Inner>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for RepaintTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
-    impl Task {
-        fn execute(&self) {
-            if let Some(Err(e)) = self.inner.session.dispatch(|| self.scheduler.tick_task(&self.inner)) {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("invalidate loop tick: {e}"),
-                );
-            }
+}
+
+impl cef::rc::Rc for RepaintTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for RepaintTask {
+    fn execute(&self) {
+        jfn_platform_abi::FrameSource::request_frame(&*self.inner);
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+#[derive(Clone)]
+struct KickTask {
+    scheduler: PaintScheduler,
+    inner: Arc<Inner>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for KickTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for KickTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for KickTask {
+    fn execute(&self) {
+        if let Some(Err(e)) = self
+            .inner
+            .session
+            .dispatch(|| self.scheduler.kick_task(&self.inner))
+        {
+            self.inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("invalidate loop kick", e));
         }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+#[derive(Clone)]
+struct TickTask {
+    scheduler: PaintScheduler,
+    inner: Arc<Inner>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for TickTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for TickTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for TickTask {
+    fn execute(&self) {
+        if let Some(Err(e)) = self
+            .inner
+            .session
+            .dispatch(|| self.scheduler.tick_task(&self.inner))
+        {
+            self.inner
+                .surface()
+                .platform()
+                .failed(PlatformError::new("invalidate loop tick", e));
+        }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }

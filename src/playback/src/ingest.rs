@@ -5,10 +5,9 @@
 //! the [`Input`] vocabulary (the window-extent mirror for the
 //! geometry-save cache).
 //!
-//! Per-process state (fullscreen, window_max, display_hz)
+//! Per-process state (fullscreen, `window_max`, `display_hz`)
 //! lives in [`IngestState`] so multiple
 //! ingest calls observe the same change-suppression behavior.
-
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use jfn_mpv::{Event, ObserveId, PropertyValue};
@@ -54,6 +53,14 @@ pub enum IngestError {
     OsdDimsExtent(#[from] ExtentError),
     #[error("window scale: {0}")]
     Scale(#[from] WindowStateError),
+    #[error("mpv refused a request: {0}")]
+    Refused(#[from] jfn_mpv::Error),
+    #[error("mpv reported a malformed {0}")]
+    Malformed(&'static str),
+    #[error("mpv ended a file for the unknown reason {0}")]
+    EndFileReason(i64),
+    #[error("mpv dropped events: its event queue overflowed")]
+    QueueOverflow,
 }
 
 /// Caller-provided platform hooks. Implementations stay outside this crate so
@@ -71,7 +78,7 @@ pub trait IngestCtx {
 /// variants exist because the prior C++ path didn't route them through
 /// the dispatcher queue either.
 #[derive(Debug)]
-pub(crate) enum IngestOut {
+pub enum IngestOut {
     Input(Input),
     /// The window-extent cell was rewritten; the driver wakes the
     /// platform-abi window subscribers, which pull the new snapshot.
@@ -134,7 +141,7 @@ impl IngestState {
 
 /// Decode one [`Event`] into zero or more [`IngestOut`]s.
 /// Re-exported under stable FFI-facing name for [`crate::ingest_driver`].
-pub(crate) fn ingest_event_for_ffi<C: IngestCtx>(
+pub fn ingest_event_for_ffi<C: IngestCtx>(
     event: &Event,
     state: &IngestState,
     ctx: &C,
@@ -144,7 +151,7 @@ pub(crate) fn ingest_event_for_ffi<C: IngestCtx>(
 
 /// Run only the property-digest path. Used by the Wayland fast path
 /// that synthesizes osd-dimension updates outside the mpv event stream.
-pub(crate) fn ingest_property_for_ffi<C: IngestCtx>(
+pub fn ingest_property_for_ffi<C: IngestCtx>(
     id: ObserveId,
     value: &PropertyValue,
     state: &IngestState,
@@ -153,7 +160,7 @@ pub(crate) fn ingest_property_for_ffi<C: IngestCtx>(
     digest_property(id, value, state, ctx)
 }
 
-pub(crate) fn ingest<C: IngestCtx>(
+pub fn ingest<C: IngestCtx>(
     event: &Event,
     state: &IngestState,
     ctx: &C,
@@ -161,18 +168,22 @@ pub(crate) fn ingest<C: IngestCtx>(
     Ok(match event {
         Event::Shutdown => vec![IngestOut::Shutdown],
         Event::FileLoaded => vec![IngestOut::Input(Input::FileLoaded)],
-        Event::EndFile(reason) => Some(end_file_input(reason))
-            .into_iter()
-            .map(IngestOut::Input)
-            .collect(),
+        Event::EndFile(reason) => vec![IngestOut::Input(end_file_input(reason)?)],
+        Event::QueueOverflow => return Err(IngestError::QueueOverflow),
         Event::PropertyChange { id, value, .. } => digest_property(*id, value, state, ctx)?,
+        Event::GetPropertyReply { error, .. }
+        | Event::SetPropertyReply { error, .. }
+        | Event::CommandReply { error, .. } => {
+            jfn_mpv::check(*error)?;
+            Vec::new()
+        }
         _ => Vec::new(),
     })
 }
 
-fn end_file_input(reason: &jfn_mpv::EndFileReason) -> Input {
+fn end_file_input(reason: &jfn_mpv::EndFileReason) -> Result<Input, IngestError> {
     use jfn_mpv::EndFileReason as R;
-    match reason {
+    Ok(match reason {
         R::Eof | R::Redirect => Input::EndFile {
             reason: EndReason::Eof,
             error_message: String::new(),
@@ -185,11 +196,8 @@ fn end_file_input(reason: &jfn_mpv::EndFileReason) -> Input {
             reason: EndReason::Error,
             error_message: e.to_string(),
         },
-        R::Unknown(_) => Input::EndFile {
-            reason: EndReason::Canceled,
-            error_message: String::new(),
-        },
-    }
+        R::Unknown(reason) => return Err(IngestError::EndFileReason(*reason)),
+    })
 }
 
 fn digest_property<C: IngestCtx>(
@@ -198,70 +206,68 @@ fn digest_property<C: IngestCtx>(
     state: &IngestState,
     ctx: &C,
 ) -> Result<Vec<IngestOut>, IngestError> {
-    use observe_id::*;
+    use observe_id::{
+        CACHE_STATE, CORE_IDLE, DISPLAY_FPS, DURATION, FULLSCREEN, OSD_DIMS, PAUSE,
+        PAUSED_FOR_CACHE, SEEKING, SPEED, TIME_POS, VIDEO_FRAME_INFO, WINDOW_ID, WINDOW_MAX,
+    };
     Ok(match id {
         OSD_DIMS => digest_osd_dims(value, state, ctx)?,
-        PAUSE => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::PauseChanged(f))])
-            .unwrap_or_default(),
-        TIME_POS => as_double(value)
-            .map(|d| vec![IngestOut::Input(Input::Position((d * 1_000_000.0) as i64))])
-            .unwrap_or_default(),
-        DURATION => as_double(value)
-            .map(|d| vec![IngestOut::Input(Input::Duration((d * 1_000_000.0) as i64))])
-            .unwrap_or_default(),
-        FULLSCREEN => match as_flag(value) {
-            Some(f) => {
-                state.fullscreen.store(f, Ordering::Relaxed);
-                vec![IngestOut::Input(Input::Fullscreen {
-                    fullscreen: f,
-                    was_maximized: if f { state.window_maximized() } else { false },
-                })]
-            }
-            None => Vec::new(),
-        },
-        SPEED => as_double(value)
-            .map(|d| vec![IngestOut::Input(Input::Speed(d))])
-            .unwrap_or_default(),
-        SEEKING => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::SeekingChanged(f))])
-            .unwrap_or_default(),
-        PAUSED_FOR_CACHE => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::PausedForCache(f))])
-            .unwrap_or_default(),
-        CORE_IDLE => as_flag(value)
-            .map(|f| vec![IngestOut::Input(Input::CoreIdle(f))])
-            .unwrap_or_default(),
+        PAUSE => as_flag("pause", value)?
+            .map_or_default(|f| vec![IngestOut::Input(Input::PauseChanged(f))]),
+        TIME_POS => as_double("time-pos", value)?
+            .map_or_default(|d| vec![IngestOut::Input(Input::Position((d * 1_000_000.0) as i64))]),
+        DURATION => as_double("duration", value)?
+            .map_or_default(|d| vec![IngestOut::Input(Input::Duration((d * 1_000_000.0) as i64))]),
+        FULLSCREEN => as_flag("fullscreen", value)?.map_or_else(Vec::new, |f| {
+            state.fullscreen.store(f, Ordering::Relaxed);
+            vec![IngestOut::Input(Input::Fullscreen {
+                fullscreen: f,
+                was_maximized: if f { state.window_maximized() } else { false },
+            })]
+        }),
+        SPEED => {
+            as_double("speed", value)?.map_or_default(|d| vec![IngestOut::Input(Input::Speed(d))])
+        }
+        SEEKING => as_flag("seeking", value)?
+            .map_or_default(|f| vec![IngestOut::Input(Input::SeekingChanged(f))]),
+        PAUSED_FOR_CACHE => as_flag("paused-for-cache", value)?
+            .map_or_default(|f| vec![IngestOut::Input(Input::PausedForCache(f))]),
+        CORE_IDLE => as_flag("core-idle", value)?
+            .map_or_default(|f| vec![IngestOut::Input(Input::CoreIdle(f))]),
         VIDEO_FRAME_INFO => vec![IngestOut::Input(Input::VideoFrameAvailable(!matches!(
             value,
             PropertyValue::None
         )))],
-        WINDOW_ID => {
-            if let Some(id) = as_int(value) {
-                let previous = state.window_id.swap(id, Ordering::Relaxed);
-                if id != previous {
-                    return Ok(vec![IngestOut::WindowHandleChanged(id)]);
+        WINDOW_ID => match *value {
+            PropertyValue::None => Vec::new(),
+            PropertyValue::Int(id) => {
+                let previous = state.window_id();
+                state.window_id.store(id, Ordering::Relaxed);
+                if state.window_id() == previous {
+                    Vec::new()
+                } else {
+                    vec![IngestOut::WindowHandleChanged(id)]
                 }
             }
-            Vec::new()
-        }
+            _ => return Err(IngestError::Malformed("window-id")),
+        },
         WINDOW_MAX => {
-            if let Some(f) = as_flag(value) {
+            if let Some(f) = as_flag("window-maximized", value)? {
                 state.window_maximized.store(f, Ordering::Relaxed);
             }
             Vec::new()
         }
         DISPLAY_FPS => {
-            let Some(fps) = as_double(value) else {
+            let Some(fps) = as_double("display-fps", value)? else {
                 return Ok(Vec::new());
             };
-            if fps == state.display_hz() {
+            if fps.total_cmp(&state.display_hz()).is_eq() {
                 return Ok(Vec::new());
             }
             state.set_display_hz(fps);
             vec![IngestOut::Input(Input::DisplayHz(fps))]
         }
-        CACHE_STATE => digest_cache_state(value),
+        CACHE_STATE => digest_cache_state(value)?,
         _ => Vec::new(),
     })
 }
@@ -271,21 +277,31 @@ fn digest_osd_dims<C: IngestCtx>(
     state: &IngestState,
     ctx: &C,
 ) -> Result<Vec<IngestOut>, IngestError> {
-    let PropertyValue::Node(node) = value else {
-        return Ok(Vec::new());
+    const PROPERTY: &str = "osd-dimensions";
+    let node = match value {
+        PropertyValue::None => return Ok(Vec::new()),
+        PropertyValue::Node(node) => node,
+        _ => return Err(IngestError::Malformed(PROPERTY)),
     };
-    let w = node.get("w").and_then(|v| v.as_int()).unwrap_or(0);
-    let h = node.get("h").and_then(|v| v.as_int()).unwrap_or(0);
+    let (Some(w), Some(h)) = (
+        node.get("w").and_then(jfn_mpv::Node::as_int),
+        node.get("h").and_then(jfn_mpv::Node::as_int),
+    ) else {
+        return Err(IngestError::Malformed(PROPERTY));
+    };
     if w <= 0 || h <= 0 {
         return Ok(Vec::new());
     }
     let (w, h) = (i32::try_from(w)?, i32::try_from(h)?);
     let physical = PhysicalSize { w, h };
     let scale = ctx.scale()?;
-    let extent = match ctx.os_logical_size().filter(|l| l.w > 0 && l.h > 0) {
-        Some(logical) => extent_at(scale, logical),
-        None => extent_of(scale, physical),
-    };
+    let extent = ctx
+        .os_logical_size()
+        .filter(|l| l.w > 0 && l.h > 0)
+        .map_or_else(
+            || WindowExtent::new(physical, scale, physical.to_logical(scale)?),
+            |logical| extent_at(scale, logical),
+        );
     let extent = extent?;
     state.set_window_extent(extent);
     Ok(vec![IngestOut::WindowExtentChanged])
@@ -293,61 +309,50 @@ fn digest_osd_dims<C: IngestCtx>(
 
 /// The extent a reported scale and an exact logical content size name; the
 /// physical size is the single conversion of the logical one.
-pub(crate) fn extent_at(scale: Scale, logical: LogicalSize) -> Result<WindowExtent, ExtentError> {
+pub fn extent_at(scale: Scale, logical: LogicalSize) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(logical.to_physical(scale)?, scale, logical)
 }
 
-/// The extent a reported scale and mpv's exact pixel size name.
-///
-/// mpv's pixel size is carried through verbatim; the logical size is the
-/// single conversion of it.
-pub(crate) fn extent_of(scale: Scale, physical: PhysicalSize) -> Result<WindowExtent, ExtentError> {
-    WindowExtent::new(physical, scale, physical.to_logical(scale)?)
-}
-
-fn digest_cache_state(value: &PropertyValue) -> Vec<IngestOut> {
-    let PropertyValue::Node(node) = value else {
-        return Vec::new();
+fn digest_cache_state(value: &PropertyValue) -> Result<Vec<IngestOut>, IngestError> {
+    const PROPERTY: &str = "demuxer-cache-state";
+    let node = match value {
+        PropertyValue::None => return Ok(Vec::new()),
+        PropertyValue::Node(node) => node,
+        _ => return Err(IngestError::Malformed(PROPERTY)),
     };
-    let Some(arr) = node.get("seekable-ranges").and_then(|v| v.as_array()) else {
-        return Vec::new();
+    let Some(ranges) = node.get("seekable-ranges") else {
+        return Ok(Vec::new());
     };
+    let arr = ranges.as_array().ok_or(IngestError::Malformed(PROPERTY))?;
     let mut ranges = Vec::with_capacity(arr.len().min(MAX_BUFFERED_RANGES));
     for range in arr.iter().take(MAX_BUFFERED_RANGES) {
-        let start = range
-            .get("start")
-            .and_then(|v| v.as_double())
-            .unwrap_or(0.0);
-        let end = range.get("end").and_then(|v| v.as_double()).unwrap_or(0.0);
+        let (Some(start), Some(end)) = (
+            range.get("start").and_then(jfn_mpv::Node::as_double),
+            range.get("end").and_then(jfn_mpv::Node::as_double),
+        ) else {
+            return Err(IngestError::Malformed(PROPERTY));
+        };
         ranges.push(PlaybackBufferedRange {
             start_ticks: (start * 10_000_000.0) as i64,
             end_ticks: (end * 10_000_000.0) as i64,
         });
     }
-    vec![IngestOut::Input(Input::BufferedRanges(ranges))]
+    Ok(vec![IngestOut::Input(Input::BufferedRanges(ranges))])
 }
 
-fn as_flag(v: &PropertyValue) -> Option<bool> {
-    if let PropertyValue::Flag(f) = v {
-        Some(*f)
-    } else {
-        None
+const fn as_flag(property: &'static str, v: &PropertyValue) -> Result<Option<bool>, IngestError> {
+    match v {
+        PropertyValue::None => Ok(None),
+        PropertyValue::Flag(f) => Ok(Some(*f)),
+        _ => Err(IngestError::Malformed(property)),
     }
 }
 
-fn as_int(v: &PropertyValue) -> Option<i64> {
-    if let PropertyValue::Int(i) = v {
-        Some(*i)
-    } else {
-        None
-    }
-}
-
-fn as_double(v: &PropertyValue) -> Option<f64> {
-    if let PropertyValue::Double(d) = v {
-        Some(*d)
-    } else {
-        None
+const fn as_double(property: &'static str, v: &PropertyValue) -> Result<Option<f64>, IngestError> {
+    match v {
+        PropertyValue::None => Ok(None),
+        PropertyValue::Double(d) => Ok(Some(*d)),
+        _ => Err(IngestError::Malformed(property)),
     }
 }
 

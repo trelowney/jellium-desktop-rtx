@@ -44,7 +44,8 @@ pub struct SharedTexture {
 #[cfg(target_os = "linux")]
 impl SharedTexture {
     /// `planes` must already own their fds — see the module docs.
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         coded: FrameSize,
         visible_rect: FrameSize,
         format: DmabufFormat,
@@ -60,27 +61,33 @@ impl SharedTexture {
         }
     }
 
-    pub fn coded(&self) -> FrameSize {
+    #[must_use]
+    pub const fn coded(&self) -> FrameSize {
         self.coded
     }
 
-    pub fn format(&self) -> DmabufFormat {
+    #[must_use]
+    pub const fn format(&self) -> DmabufFormat {
         self.format
     }
 
-    pub fn modifier(&self) -> u64 {
+    #[must_use]
+    pub const fn modifier(&self) -> u64 {
         self.modifier
     }
 
+    #[must_use]
     pub fn planes(&self) -> &[DmabufPlane] {
         &self.planes
     }
 
-    pub fn visible_rect(&self) -> FrameSize {
+    #[must_use]
+    pub const fn visible_rect(&self) -> FrameSize {
         self.visible_rect
     }
 
-    pub fn visible(&self) -> FrameSize {
+    #[must_use]
+    pub const fn visible(&self) -> FrameSize {
         visible_or_coded(self.visible_rect, self.coded)
     }
 }
@@ -157,7 +164,7 @@ impl SharedTexture {
     }
 }
 
-fn visible_or_coded(visible_rect: FrameSize, coded: FrameSize) -> FrameSize {
+const fn visible_or_coded(visible_rect: FrameSize, coded: FrameSize) -> FrameSize {
     if visible_rect.w > 0 && visible_rect.h > 0 {
         visible_rect
     } else {

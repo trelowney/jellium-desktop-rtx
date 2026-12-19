@@ -1,17 +1,17 @@
 #![allow(non_snake_case)]
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSScreen, NSWorkspace};
+use objc2_app_kit::{NSEventType, NSPasteboard, NSPasteboardTypeString, NSScreen, NSWorkspace};
 use objc2_core_foundation::{CFRunLoop, CFString, kCFRunLoopDefaultMode};
 use objc2_foundation::{NSDefaultRunLoopMode, NSString, NSURL};
 use objc2_io_kit::{
-    IOPMAssertionCreateWithName, IOPMAssertionID, IOPMAssertionRelease, kIOPMAssertionLevelOn,
-    kIOReturnSuccess,
+    IOPMAssertionCreateWithName, IOPMAssertionID, IOPMAssertionRelease, IOReturn,
+    kIOPMAssertionLevelOn, kIOReturnSuccess,
 };
 
 use jfn_platform_abi::geometry::{
@@ -22,108 +22,95 @@ pub use jfn_platform_abi::{
     Content, DisplayBackend, JfnRect, PaintFrame, Platform, Presented, Visibility,
     VisibilityCommit, WindowDecorations,
 };
+use jfn_playback::CoordinatorHandle;
+use jfn_playback::sink_core::RunningSink;
+use jfn_playback::window_source::MpvWindowSource;
 
-// =====================================================================
-// State-bound bodies ported to native Rust. Each reaches the AppKit
-// NSWindow* through the jfn_macos_get_window() accessor (C++ still owns
-// g_window for now); call paths and side-effects mirror the original.
-// =====================================================================
-
-// jfn_macos_get_window + jfn_macos_apply_theme_color_on_main are now
-// Rust-side (see src/macos/src/init.rs).
 use crate::dispatch::{post_to_main, run_on_main_async, wake_main_queue};
-use crate::init::{jfn_macos_apply_theme_color_on_main, jfn_macos_get_window};
+use crate::init::{ApplicationTargets, CallbackFailures, PlayerWindow, macos_early_init};
 use crate::screen::{DisplaySerialNumber, ScreenIdentity};
-use jfn_platform_abi::{PointsToPixelsError, points_to_pixels};
-
-/// Tint AppKit fills behind mpv's CAMetalLayer / NSWindow root so the
-/// resize-gap stale-texture window (which AGENTS.md explicitly accepts
-/// over stretching) matches mpv's own background — no visible flash.
-/// Hops to the main queue when called from another thread.
-pub fn macos_set_theme_color(rgb: u32) {
-    run_on_main_async(move || jfn_macos_apply_theme_color_on_main(rgb));
-}
+use jfn_platform_abi::{
+    AllocError, DetachError, PlatformError, WindowStateError, points_to_pixels,
+};
 
 // =====================================================================
-// IOPMLib idle inhibit. Keeps an assertion alive across calls; level==0
-// releases it. Levels: 0=None, 1=System, 2=Display.
+// IOPMLib idle inhibit. Keeps an assertion alive across calls; each call
+// releases the one before it.
 // =====================================================================
 
 const K_IOPM_NULL_ASSERTION_ID: IOPMAssertionID = 0;
 
-static G_IDLE_ASSERTION: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(K_IOPM_NULL_ASSERTION_ID);
+#[derive(Debug, thiserror::Error)]
+#[error("IOKit returned {0:#x}")]
+struct IdleAssertionRefused(IOReturn);
 
-pub fn macos_set_idle_inhibit(level: c_int) {
-    // Release any active assertion first (matches C++ behavior on every
-    // call, not just level == None).
-    let prev = G_IDLE_ASSERTION.swap(K_IOPM_NULL_ASSERTION_ID, Ordering::SeqCst);
-    if prev != K_IOPM_NULL_ASSERTION_ID {
-        let _ = IOPMAssertionRelease(prev);
+const fn io_kit(returned: IOReturn) -> Result<(), IdleAssertionRefused> {
+    if returned == kIOReturnSuccess {
+        Ok(())
+    } else {
+        Err(IdleAssertionRefused(returned))
+    }
+}
+
+fn inhibit_idle(
+    held: &mut IOPMAssertionID,
+    level: IdleInhibitLevel,
+) -> Result<(), IdleAssertionRefused> {
+    let previous = std::mem::replace(held, K_IOPM_NULL_ASSERTION_ID);
+    if previous != K_IOPM_NULL_ASSERTION_ID {
+        io_kit(IOPMAssertionRelease(previous))?;
     }
 
-    // Levels: None=0, System=1, Display=2. kIOPMAssertionTypePrevent* are
-    // CFSTR() macros with no linker symbol, so build the CFStrings here.
     let assertion_type = match level {
-        2 => CFString::from_str("PreventUserIdleDisplaySleep"),
-        1 => CFString::from_str("PreventUserIdleSystemSleep"),
-        _ => return,
+        IdleInhibitLevel::Display => CFString::from_str("PreventUserIdleDisplaySleep"),
+        IdleInhibitLevel::System => CFString::from_str("PreventUserIdleSystemSleep"),
+        IdleInhibitLevel::None => return Ok(()),
     };
     let name = CFString::from_str("Jellium Desktop media playback");
 
-    let mut id: IOPMAssertionID = K_IOPM_NULL_ASSERTION_ID;
-    // SAFETY: both strings are live for the call and `id` is a valid slot.
-    let rc = unsafe {
+    io_kit(unsafe {
         IOPMAssertionCreateWithName(
             Some(&assertion_type),
             kIOPMAssertionLevelOn,
             Some(&name),
-            &mut id,
+            held,
         )
-    };
-    if rc == kIOReturnSuccess && id != K_IOPM_NULL_ASSERTION_ID {
-        G_IDLE_ASSERTION.store(id, Ordering::SeqCst);
-    }
+    })
 }
 
 // =====================================================================
-// Window-bound queries. g_window stays C-owned for the moment; both
-// route through the jfn_macos_get_window() accessor.
+// Window-bound queries.
 // =====================================================================
 
 /// The window's `backingScaleFactor`, or the main screen's before a window
 /// exists.
-pub fn macos_scale() -> Scale {
-    unsafe {
-        let win = jfn_macos_get_window();
-        if !win.is_null() {
-            return crate::scale::report_backing(
-                "window",
-                Some(objc2::msg_send![win, backingScaleFactor]),
-            );
-        }
-    }
-    macos_display_scale()
+pub(crate) fn macos_scale(window: &PlayerWindow) -> Result<Scale, WindowStateError> {
+    let Some(window) = window.ns_window() else {
+        return macos_display_scale();
+    };
+    let factor: f64 = unsafe { objc2::msg_send![&*window, backingScaleFactor] };
+    crate::scale::scale_from_backing(factor).ok_or(WindowStateError::DisplayScale)
 }
 
-pub fn macos_window_position() -> Result<Option<WindowPlacement>, PointsToPixelsError> {
+pub(crate) fn macos_window_position(
+    window: &PlayerWindow,
+) -> Result<Option<WindowPlacement>, WindowStateError> {
+    let Some(window) = window.ns_window() else {
+        return Ok(None);
+    };
     unsafe {
-        let win = jfn_macos_get_window();
-        if win.is_null() {
-            return Ok(None);
-        }
-        let screen: Option<Retained<NSScreen>> = objc2::msg_send![win, screen];
+        let screen: Option<Retained<NSScreen>> = objc2::msg_send![&*window, screen];
         let Some(screen) = screen else {
             return Ok(None);
         };
-        let frame: objc2_foundation::NSRect = objc2::msg_send![win, frame];
+        let frame: objc2_foundation::NSRect = objc2::msg_send![&*window, frame];
         let visible = screen.visibleFrame();
-        let scale =
-            crate::scale::report_backing("window screen", Some(screen.backingScaleFactor()));
+        let scale = crate::scale::scale_from_backing(screen.backingScaleFactor())
+            .ok_or(WindowStateError::DisplayScale)?;
         let lx = frame.origin.x - visible.origin.x;
         let ly = (visible.origin.y + visible.size.height) - (frame.origin.y + frame.size.height);
         Ok(Some(WindowPlacement::new(
-            screen_unique_name(&screen),
+            screen_unique_name(&screen).map_err(|_| WindowStateError::MonitorInfo)?,
             WindowPos {
                 x: points_to_pixels(scale, lx)?,
                 y: points_to_pixels(scale, ly)?,
@@ -137,23 +124,23 @@ unsafe extern "C" {
     fn CGDisplaySerialNumber(display: u32) -> u32;
 }
 
-fn screen_unique_name(screen: &NSScreen) -> Option<ScreenName> {
+fn screen_unique_name(screen: &NSScreen) -> Result<Option<ScreenName>, PlatformError> {
     let localized: Retained<NSString> = unsafe { objc2::msg_send![screen, localizedName] };
     let description: Retained<AnyObject> = unsafe { objc2::msg_send![screen, deviceDescription] };
     let key = NSString::from_str("NSScreenNumber");
     let number: Option<Retained<AnyObject>> =
         unsafe { objc2::msg_send![&*description, objectForKey: &*key] };
-    let display: u32 = match number {
-        Some(number) => unsafe { objc2::msg_send![&*number, unsignedIntValue] },
-        None => 0,
-    };
+    let number =
+        number.ok_or_else(|| PlatformError::new("screen name", "the screen has no number"))?;
+    let display: u32 = unsafe { objc2::msg_send![&*number, unsignedIntValue] };
     let serial = DisplaySerialNumber(unsafe { CGDisplaySerialNumber(display) });
-    ScreenIdentity::parse(&localized.to_string(), serial).unique_name()
+    Ok(ScreenIdentity::parse(&localized.to_string(), serial).unique_name())
 }
 
-fn visible_bounds(screen: &NSScreen, source: &str) -> Result<Bounds, PointsToPixelsError> {
+fn visible_bounds(screen: &NSScreen) -> Result<Bounds, ClampError> {
     let visible = screen.visibleFrame();
-    let scale = crate::scale::report_backing(source, Some(screen.backingScaleFactor()));
+    let scale =
+        crate::scale::scale_from_backing(screen.backingScaleFactor()).ok_or(ClampError::Scale)?;
     Ok(Bounds {
         w: points_to_pixels(scale, visible.size.width)?,
         h: points_to_pixels(scale, visible.size.height)?,
@@ -163,13 +150,12 @@ fn visible_bounds(screen: &NSScreen, source: &str) -> Result<Bounds, PointsToPix
 /// Backing scale factor of the main screen. A saved position in backing
 /// pixels cannot be mapped to an `NSScreen` without identity persistence, so
 /// no position selects a screen here.
-pub fn macos_display_scale() -> Scale {
+pub fn macos_display_scale() -> Result<Scale, WindowStateError> {
     // SAFETY: this entry point runs on the AppKit main thread.
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
-    crate::scale::report_backing(
-        "main screen",
-        NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()),
-    )
+    NSScreen::mainScreen(mtm)
+        .and_then(|screen| crate::scale::scale_from_backing(screen.backingScaleFactor()))
+        .ok_or(WindowStateError::DisplayScale)
 }
 
 pub fn macos_clamp_window_geometry(g: &WindowGeometry) -> Result<PlacedGeometry, ClampError> {
@@ -179,10 +165,12 @@ pub fn macos_clamp_window_geometry(g: &WindowGeometry) -> Result<PlacedGeometry,
         g,
         |name| {
             for screen in NSScreen::screens(mtm).iter() {
-                if screen_unique_name(&screen).as_ref() == Some(name) {
+                let unique_name =
+                    screen_unique_name(&screen).map_err(|_| ClampError::MonitorInfo)?;
+                if unique_name.as_ref() == Some(name) {
                     return Ok(Some(TargetScreen {
                         mpv: MpvScreen::Name(name.clone()),
-                        bounds: visible_bounds(&screen, "saved screen")?,
+                        bounds: visible_bounds(&screen)?,
                     }));
                 }
             }
@@ -190,42 +178,14 @@ pub fn macos_clamp_window_geometry(g: &WindowGeometry) -> Result<PlacedGeometry,
         },
         || {
             NSScreen::mainScreen(mtm)
-                .map(|screen| visible_bounds(&screen, "main screen"))
+                .map(|screen| visible_bounds(&screen))
                 .transpose()
-                .map_err(ClampError::from)
         },
     )
 }
 
-// macos_early_init / macos_init / macos_cleanup + jfn_macos_get_input_view
-// now live in src/macos/src/init.rs.
-use crate::init::{macos_cleanup, macos_early_init, macos_init};
-
 // jfn_input_macos_set_cursor lives in src/macos/src/input.rs (Rust).
-use crate::input::jfn_input_macos_set_cursor;
-
-// =====================================================================
-// Fullscreen — thin pass-through to mpv. The actual style/state
-// transitions are driven through mpv's macOS VO. We keep the no-mpv
-// guard to match the original behavior.
-// =====================================================================
-
-use jfn_mpv::api::{jfn_mpv_set_fullscreen, jfn_mpv_toggle_fullscreen};
-use jfn_mpv::boot::jfn_mpv_handle_get;
-
-pub fn macos_set_fullscreen(fullscreen: bool) {
-    if jfn_mpv_handle_get().is_null() {
-        return;
-    }
-    jfn_mpv_set_fullscreen(fullscreen);
-}
-
-pub fn macos_toggle_fullscreen() {
-    if jfn_mpv_handle_get().is_null() {
-        return;
-    }
-    jfn_mpv_toggle_fullscreen();
-}
+use crate::input::{Cursor, jfn_input_macos_set_cursor};
 
 // =====================================================================
 // Message pump / NSApplication run loop / wake.
@@ -239,7 +199,7 @@ const NS_EVENT_MASK_ANY: u64 = u64::MAX;
 /// CFRunLoop mode for sources that don't deliver via NSEvent (e.g.
 /// CEF's wake source, GCD main-queue blocks). Used during the
 /// pre-CefInitialize wait-for-VO loop where we interleave with mpv
-/// events and during the macos_init wait-for-window loop.
+/// events and during the PlayerWindow::attach wait-for-window loop.
 pub fn macos_pump() {
     unsafe {
         // @autoreleasepool — bracket allocations from sendEvent / event
@@ -284,32 +244,6 @@ pub fn macos_run_main_loop() {
     }
 }
 
-/// Wakeup hook to install with `mpv_set_wakeup_callback`. Bridges mpv's
-/// foreign-thread wakeup notification into a dispatch on the main queue,
-/// which causes `CFRunLoopRunInMode(default, _, returnAfterSourceHandled=1)`
-/// to return promptly. Used during the pre-CefInitialize VO-wait loop so
-/// the main thread can block on the run loop instead of polling
-/// `mpv_wait_event(0)`. The block is a no-op — the side effect is the run
-/// loop wake.
-///
-/// # Safety
-/// Called by mpv from an arbitrary thread; `_data` is unused, so any value
-/// (including null) is fine.
-pub unsafe extern "C" fn macos_mpv_wakeup_cb(_data: *mut c_void) {
-    wake_main_queue();
-}
-
-/// Pump pending NSEvents (non-blocking), then block on `CFRunLoopRunInMode`
-/// until a source fires (e.g. the dispatch-async block posted by
-/// `macos_mpv_wakeup_cb`, a CEF wake source, or a GCD main-queue block) or
-/// `seconds` elapses. `returnAfterSourceHandled` is true: the call returns
-/// as soon as the run loop services one source. Used by the VO-wait loop.
-pub fn macos_pump_block(seconds: f64) {
-    macos_pump();
-    // SAFETY: reading the framework's run-loop mode constant.
-    let _ = CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, seconds, true);
-}
-
 /// Wait without a polling deadline. The caller must drain native events
 /// before checking its readiness predicate, and must not drain them again
 /// between that check and this wait. Queued main-thread wake blocks then
@@ -323,7 +257,7 @@ pub(crate) fn macos_wait_for_source() {
 ///
 /// # Safety
 /// Must run on the AppKit main thread.
-unsafe fn stop_app_with_sentinel() {
+unsafe fn stop_app_with_sentinel(failures: &CallbackFailures) {
     unsafe {
         let pool: *mut objc2::runtime::AnyObject =
             objc2::msg_send![objc2::class!(NSAutoreleasePool), new];
@@ -333,12 +267,10 @@ unsafe fn stop_app_with_sentinel() {
         let _: () = objc2::msg_send![app, stop: std::ptr::null_mut::<objc2::runtime::AnyObject>()];
         // Sentinel applicationDefined NSEvent guarantees there *is* a
         // next iteration even if no other events arrive.
-        // NSEventTypeApplicationDefined == 15.
-        const NS_EVENT_TYPE_APPLICATION_DEFINED: u64 = 15;
         let zero_point = objc2_foundation::NSPoint { x: 0.0, y: 0.0 };
         let sentinel: *mut objc2::runtime::AnyObject = objc2::msg_send![
             objc2::class!(NSEvent),
-            otherEventWithType: NS_EVENT_TYPE_APPLICATION_DEFINED,
+            otherEventWithType: NSEventType::ApplicationDefined,
             location: zero_point,
             modifierFlags: 0u64,
             timestamp: 0.0f64,
@@ -348,7 +280,12 @@ unsafe fn stop_app_with_sentinel() {
             data1: 0isize,
             data2: 0isize,
         ];
-        if !sentinel.is_null() {
+        if sentinel.is_null() {
+            failures.fail(DetachError::new(
+                "main loop stop",
+                "AppKit created no event",
+            ));
+        } else {
             let _: () = objc2::msg_send![app, postEvent: sentinel, atStart: true];
         }
         let _: () = objc2::msg_send![pool, drain];
@@ -358,14 +295,17 @@ unsafe fn stop_app_with_sentinel() {
 /// Stop the NSApplication run loop from any thread. Posts the stop to the
 /// main queue — never inline, so the calling frame unwinds first — and wakes
 /// the run loop. Fire-and-forget.
-pub fn macos_wake_main_loop() {
-    post_to_main(|| unsafe { stop_app_with_sentinel() });
+fn macos_wake_main_loop(failures: &CallbackFailures) {
+    let stopping = failures.clone();
+    post_to_main(move || unsafe { stop_app_with_sentinel(&stopping) });
     // Belt-and-suspenders: also wake the main CFRunLoop directly in case the
     // main thread is currently in CFRunLoopRunInMode rather than [NSApp run].
     // Harmless when [NSApp run] is active.
-    if let Some(rl) = CFRunLoop::main() {
-        rl.wake_up();
-    }
+    let Some(main) = CFRunLoop::main() else {
+        failures.fail(DetachError::new("main loop stop", "no main run loop"));
+        return;
+    };
+    main.wake_up();
 }
 
 /// Run `work` on a side thread while the main thread pumps CFRunLoop until
@@ -387,6 +327,8 @@ pub fn macos_run_blocking(
     }
     let completion = Completion(done.clone());
     let t = jfn_platform_abi::blocking::spawn_preserving(work, |work| {
+        use nix::sys::signal::{SigHandler, Signal, signal};
+        unsafe { signal(Signal::SIGALRM, SigHandler::Handler(sigalrm_noop)) }?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
@@ -394,8 +336,6 @@ pub fn macos_run_blocking(
             .name("jfn-blocking".into())
             .spawn(move || {
                 let _completion = completion;
-                use nix::sys::signal::{SigHandler, Signal, signal};
-                let _ = unsafe { signal(Signal::SIGALRM, SigHandler::Handler(sigalrm_noop)) };
                 runtime.block_on(work);
             })
     })?;
@@ -425,43 +365,53 @@ pub fn macos_clipboard_read_text_async(on_done: OnText) {
 
 /// Clears the general pasteboard and writes `text` as
 /// `NSPasteboardTypeString`.
-pub fn macos_clipboard_write_text(text: &str) {
+pub fn macos_clipboard_write_text(text: &str) -> Result<(), PlatformError> {
     let pb = NSPasteboard::generalPasteboard();
-    unsafe {
-        pb.clearContents();
-        let _ = pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString);
+    pb.clearContents();
+    let written =
+        pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    if written {
+        Ok(())
+    } else {
+        Err(PlatformError::new(
+            "clipboard write",
+            "the pasteboard refused the text",
+        ))
     }
 }
 
 /// Open an external URL via NSWorkspace.
-pub fn macos_open_external_url(url: &str) {
-    if url.is_empty() {
-        return;
+pub fn macos_open_external_url(url: &url::Url) -> Result<(), PlatformError> {
+    let nsurl = NSURL::URLWithString(&NSString::from_str(url.as_str()))
+        .ok_or_else(|| PlatformError::new("open URL", "not a URL"))?;
+    open_in_workspace(&nsurl).map_err(|error| PlatformError::new("open URL", error))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no application opened it")]
+struct NotOpened;
+
+fn open_in_workspace(url: &NSURL) -> Result<(), NotOpened> {
+    if NSWorkspace::sharedWorkspace().openURL(url) {
+        Ok(())
+    } else {
+        Err(NotOpened)
     }
-    let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) else {
-        return;
-    };
-    let _ = NSWorkspace::sharedWorkspace().openURL(&nsurl);
 }
 
 // =====================================================================
 // CAMetalLayer-based per-surface compositor. Owns:
 //   - the per-surface state (NSView + CAMetalLayer + cached input texture)
-//   - the surface stack (bottom-to-top, set by macos_apply_stack)
 //   - the Metal device / queue / pipeline (lazy-init on first alloc)
 //   - the expected-size transition gate (MacosResizeGate / transition
-//     clear-on-match in macos_surface_present)
+//     clear-on-match in Compositor::present)
 // CEF delivers a BGRA8 IOSurface in STRAIGHT alpha via OnAcceleratedPaint;
 // we sample it into a CAMetalLayer drawable with `color.rgb *= color.a`
 // in the fragment shader to convert to CoreAnimation's premultiplied
 // convention. CAMetalLayer.colorspace is set from the IOSurface's
 // kIOSurfaceColorSpace tag (falls back to sRGB).
 // =====================================================================
-use crate::compositor::{
-    macos_alloc_surface, macos_apply_stack, macos_free_surface, macos_set_surface_visibility,
-    macos_surface_present, macos_surface_present_software, macos_surface_resize,
-    macos_surface_window_target,
-};
+use crate::compositor::Compositor;
 
 // =====================================================================
 // Backend impl
@@ -473,22 +423,41 @@ use jfn_platform_abi::{
 };
 
 /// MPNowPlaying-backed [`jfn_platform_abi::MediaSink`].
-struct NowPlayingSink;
-
-impl jfn_platform_abi::MediaSink for NowPlayingSink {
-    fn start(&self, _instance: &jfn_platform_abi::Instance) {
-        jfn_macos_sink::jfn_macos_sink_start();
+impl jfn_platform_abi::MediaSink for MacosPlatform {
+    fn start(&self, _instance: &jfn_platform_abi::Instance) -> Result<(), PlatformError> {
+        let started = crate::sink::start(self.playback.clone())?;
+        *self.sink.lock() = Some(started);
+        Ok(())
     }
 
-    fn stop(&self) -> std::thread::Result<()> {
-        jfn_macos_sink::jfn_macos_sink_stop()
+    fn stop(&self) -> Result<(), PlatformError> {
+        let running = self.sink.lock().take();
+        running.map_or(Ok(()), RunningSink::stop)
     }
 }
 
 pub struct MacosPlatform {
+    playback: CoordinatorHandle,
+    router: std::sync::Arc<jfn_input::Router>,
+    window_source: MpvWindowSource,
+    /// Shared with the hosts, the compositor and the main-queue blocks that
+    /// act on the window.
+    window: std::sync::Arc<PlayerWindow>,
+    compositor: std::sync::Arc<Compositor>,
+    menu: crate::menu::NsMenuHost,
+    /// `Some` from early init on, except in a CEF subprocess.
+    application_targets: parking_lot::Mutex<Option<ApplicationTargets>>,
     /// The process's GPU device, handed over by [`Platform::init`]; every
     /// surface allocated after that presents with it.
     gpu: std::sync::OnceLock<std::sync::Arc<jfn_gpu_paint::Surfaces>>,
+    idle_assertion: parking_lot::Mutex<IOPMAssertionID>,
+    open_about: std::sync::Arc<dyn Fn() + Send + Sync>,
+    cursor: std::sync::Arc<parking_lot::Mutex<Cursor>>,
+    failures: CallbackFailures,
+    mpv_host: crate::mpv_host::MacosMpvHost,
+    cef_host: crate::cef_host::MacosCefHost,
+    /// `Some` from the media session's start until its stop.
+    sink: parking_lot::Mutex<Option<RunningSink>>,
 }
 
 impl Platform for MacosPlatform {
@@ -500,8 +469,14 @@ impl Platform for MacosPlatform {
         WindowDecorations::ServerThemed
     }
 
-    fn early_init(&self) {
-        macos_early_init();
+    fn early_init(&self) -> Result<(), jfn_platform_abi::PlatformInitError> {
+        *self.application_targets.lock() = macos_early_init(
+            &self.playback,
+            &self.router,
+            &self.open_about,
+            &self.failures,
+        )?;
+        Ok(())
     }
 
     fn init<'a>(
@@ -509,7 +484,7 @@ impl Platform for MacosPlatform {
         _access: &'a jfn_platform_abi::LifecycleAccess,
         _rt: &'a tokio::runtime::Handle,
         gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
-        mpv: *mut c_void,
+        _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
             self.gpu.set(gpu).map_err(|_| {
@@ -518,7 +493,12 @@ impl Platform for MacosPlatform {
                     "already initialized",
                 )
             })?;
-            macos_init(mpv)
+            self.window.attach(
+                &self.playback,
+                std::sync::Arc::clone(&self.router),
+                std::sync::Arc::clone(&self.cursor),
+                &self.failures,
+            )
         })
     }
 
@@ -527,7 +507,7 @@ impl Platform for MacosPlatform {
         _access: &'a jfn_platform_abi::LifecycleAccess,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
         Box::pin(async {
-            macos_cleanup();
+            self.window.detach(&self.compositor);
             Ok(())
         })
     }
@@ -573,22 +553,26 @@ impl Platform for MacosPlatform {
         true
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        _placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, AllocError> {
         // Surfaces exist from platform init on; before it there is nothing to
         // present one with.
-        let Some(gpu) = self.gpu.get() else {
-            tracing::error!(target: "Platform", "surface allocated before platform init");
-            return SurfaceHandle::NONE;
-        };
-        SurfaceHandle::from_ptr(macos_alloc_surface(initial, std::sync::Arc::clone(gpu)))
+        let gpu = self.gpu.get().ok_or(AllocError::Uninitialized)?;
+        Ok(SurfaceHandle::from_ptr(self.compositor.alloc_surface(
+            jfn_platform_abi::Overlay::Web,
+            std::sync::Arc::clone(gpu),
+        )?))
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, AllocError> {
+        let gpu = self.gpu.get().ok_or(AllocError::Uninitialized)?;
+        Ok(SurfaceHandle::from_ptr(self.compositor.alloc_surface(
+            jfn_platform_abi::Overlay::Shell,
+            std::sync::Arc::clone(gpu),
+        )?))
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
-        macos_free_surface(s.as_ptr());
+        self.compositor.free_surface(s.as_ptr());
         Ok(())
     }
 
@@ -598,7 +582,7 @@ impl Platform for MacosPlatform {
         frame: PaintFrame<'a>,
     ) -> Result<Presented, PaintFrame<'a>> {
         let presented = match frame.content() {
-            Content::Accelerated(tex) => macos_surface_present(s.as_ptr(), tex),
+            Content::Accelerated(tex) => self.compositor.present(s.as_ptr(), tex, &self.failures),
             // CEF on macOS runs hardware-accelerated
             // (shared_texture_supported = true), so this is only reachable
             // with --disable-gpu-compositing; the painter draws both frame
@@ -607,44 +591,40 @@ impl Platform for MacosPlatform {
                 size,
                 pixels,
                 dirty,
-            } => macos_surface_present_software(s.as_ptr(), pixels, *size, dirty),
+            } => self
+                .compositor
+                .present_software(s.as_ptr(), pixels, *size, dirty, &self.failures),
         };
         presented.ok_or(frame)
     }
 
     fn surface_resize(&self, s: SurfaceHandle, size: SurfaceSize) {
-        macos_surface_resize(s.as_ptr(), size);
+        self.compositor
+            .resize(s.as_ptr(), size, self.failures.clone());
     }
 
     fn surface_window_target(&self, s: SurfaceHandle) -> Option<jfn_platform_abi::WindowTarget> {
-        macos_surface_window_target(s.as_ptr())
+        self.compositor.window_target(s.as_ptr())
     }
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
-        macos_set_surface_visibility(s.as_ptr(), visibility)
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        // `SurfaceHandle` is `#[repr(transparent)]` over `*mut c_void`, so the
-        // slice pointer reinterprets directly.
-        macos_apply_stack(ordered.as_ptr() as *const *mut c_void, ordered.len());
-        Ok(())
+        self.compositor.set_visibility(s.as_ptr(), visibility)
     }
 
     fn menu_delivery(&self, _kind: MenuKind) -> MenuDelivery<'_> {
-        MenuDelivery::Host(&crate::menu::NsMenuHost)
+        MenuDelivery::Host(&self.menu)
     }
 
     fn mpv_host(&self) -> &dyn jfn_platform_abi::MpvHost {
-        &crate::mpv_host::MacosMpvHost
+        &self.mpv_host
     }
 
     fn cef_host(&self) -> Option<&dyn jfn_platform_abi::CefHost> {
-        Some(&crate::cef_host::MacosCefHost)
+        Some(&self.cef_host)
     }
 
     fn media_session(&self) -> &dyn jfn_platform_abi::MediaSink {
-        &NowPlayingSink
+        self
     }
 
     fn cef_paths(&self) -> std::io::Result<jfn_platform_abi::CefPaths> {
@@ -663,16 +643,24 @@ impl Platform for MacosPlatform {
         })
     }
 
-    fn set_fullscreen(&self, v: bool) {
-        macos_set_fullscreen(v);
+    fn set_fullscreen(&self, v: bool) -> Result<(), PlatformError> {
+        self.playback
+            .player()
+            .mpv()
+            .and_then(|mpv| mpv.set_fullscreen(v))
+            .map_err(|error| PlatformError::new("fullscreen", error))
     }
 
-    fn toggle_fullscreen(&self) {
-        macos_toggle_fullscreen();
+    fn toggle_fullscreen(&self) -> Result<(), PlatformError> {
+        self.playback
+            .player()
+            .mpv()
+            .and_then(|mpv| mpv.toggle_fullscreen())
+            .map_err(|error| PlatformError::new("fullscreen toggle", error))
     }
 
     fn resize_gate(&self) -> Option<&dyn jfn_platform_abi::ResizeGate> {
-        Some(&crate::compositor::MACOS_RESIZE_GATE)
+        Some(&self.compositor.resize_gate)
     }
 
     // AppKit draws the titlebar
@@ -681,22 +669,22 @@ impl Platform for MacosPlatform {
     }
 
     fn scale(&self) -> Result<Scale, jfn_platform_abi::WindowStateError> {
-        Ok(macos_scale())
+        macos_scale(&self.window)
     }
 
-    fn display_scale(&self, at: Option<WindowPos>) -> Scale {
-        crate::scale::display_scale(at)
+    fn display_scale(&self, at: Option<WindowPos>) -> Result<Scale, PlatformError> {
+        crate::scale::display_scale(at).map_err(|error| PlatformError::new("display scale", error))
     }
 
     // mpv creates the NSWindow; ingest's extent cell is its live geometry
     fn window_owner(&self) -> jfn_platform_abi::WindowOwner<'_> {
-        jfn_platform_abi::WindowOwner::Mpv(&jfn_playback::window_source::MPV_WINDOW_SOURCE)
+        jfn_platform_abi::WindowOwner::Mpv(&self.window_source)
     }
 
     fn window_position(
         &self,
     ) -> Result<Option<WindowPlacement>, jfn_platform_abi::WindowStateError> {
-        Ok(macos_window_position()?)
+        macos_window_position(&self.window)
     }
 
     fn clamp_window_geometry(
@@ -716,35 +704,62 @@ impl Platform for MacosPlatform {
     }
 
     fn wake_main_loop(&self) {
-        macos_wake_main_loop();
+        macos_wake_main_loop(&self.failures);
     }
 
-    fn set_cursor(&self, shape: jfn_platform_abi::cursor::CursorShape) {
-        jfn_input_macos_set_cursor(shape.as_raw());
+    fn set_cursor(
+        &self,
+        shape: jfn_platform_abi::cursor::CursorShape,
+    ) -> Result<(), PlatformError> {
+        jfn_input_macos_set_cursor(&self.cursor, shape);
+        Ok(())
     }
 
-    fn set_idle_inhibit(&self, level: IdleInhibitLevel) {
-        macos_set_idle_inhibit(level as c_int);
+    fn set_idle_inhibit(&self, level: IdleInhibitLevel) -> Result<(), PlatformError> {
+        inhibit_idle(&mut self.idle_assertion.lock(), level)
+            .map_err(|error| PlatformError::new("idle inhibition", error))
     }
 
-    fn set_theme_color(&self, rgb: u32) {
-        macos_set_theme_color(rgb);
+    fn follow_theme_color(
+        &self,
+        rt: &tokio::runtime::Handle,
+        mut theme_color: tokio::sync::watch::Receiver<jfn_color::Rgb>,
+    ) -> Result<(), PlatformError> {
+        theme_color.mark_changed();
+        let failures = self.failures.clone();
+        let window = std::sync::Arc::clone(&self.window);
+        rt.spawn(async move {
+            while theme_color.changed().await.is_ok() {
+                let color = *theme_color.borrow_and_update();
+                let failures = failures.clone();
+                let window = std::sync::Arc::clone(&window);
+                run_on_main_async(move || {
+                    if let Err(error) = window.apply_theme_color(color.packed()) {
+                        failures.fail(DetachError::new("titlebar theme color", error));
+                    }
+                });
+            }
+        });
+        Ok(())
     }
 
-    fn clipboard_read_text_async(&self, on_done: OnText) {
+    fn clipboard_read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
         macos_clipboard_read_text_async(on_done);
+        Ok(())
     }
 
-    fn clipboard_write_text(&self, text: &str) {
-        macos_clipboard_write_text(text);
+    fn clipboard_write_text(&self, text: &str) -> Result<(), PlatformError> {
+        macos_clipboard_write_text(text)
     }
 
-    fn open_external_url(&self, url: &str) {
-        macos_open_external_url(url);
+    fn open_external_url(&self, url: &url::Url) -> Result<(), PlatformError> {
+        macos_open_external_url(url)
     }
 
-    fn open_path(&self, path: &std::path::Path) {
-        let _ = std::process::Command::new("open").arg(path).spawn();
+    fn open_path(&self, path: &std::path::Path) -> Result<(), PlatformError> {
+        let url = NSURL::from_file_path(path)
+            .ok_or_else(|| PlatformError::new("open path", "not a file path"))?;
+        open_in_workspace(&url).map_err(|error| PlatformError::new("open path", error))
     }
 
     fn run_blocking(
@@ -755,8 +770,35 @@ impl Platform for MacosPlatform {
     }
 }
 
-pub fn make_macos_platform() -> Box<dyn Platform> {
+pub fn make_macos_platform(
+    playback: CoordinatorHandle,
+    router: std::sync::Arc<jfn_input::Router>,
+    open_about: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Box<dyn Platform> {
+    let failures = CallbackFailures::new(playback.shutdown().clone());
+    let window = std::sync::Arc::new(PlayerWindow::default());
     Box::new(MacosPlatform {
+        router,
+        compositor: std::sync::Arc::new(Compositor::new(std::sync::Arc::clone(&window))),
+        menu: crate::menu::NsMenuHost::new(std::sync::Arc::clone(&window)),
+        application_targets: parking_lot::Mutex::new(None),
+        window_source: MpvWindowSource::new(playback.clone()),
+        cursor: std::sync::Arc::new(parking_lot::Mutex::new(Cursor::new())),
+        mpv_host: crate::mpv_host::MacosMpvHost {
+            playback: playback.clone(),
+            window: std::sync::Arc::clone(&window),
+        },
+        cef_host: crate::cef_host::MacosCefHost {
+            pump: crate::cef_pump::MessagePump::new(failures.clone()),
+            window: std::sync::Arc::clone(&window),
+            shutdown: playback.shutdown().clone(),
+        },
+        window,
+        failures,
+        sink: parking_lot::Mutex::new(None),
+        playback,
         gpu: std::sync::OnceLock::new(),
+        idle_assertion: parking_lot::Mutex::new(K_IOPM_NULL_ASSERTION_ID),
+        open_about,
     })
 }

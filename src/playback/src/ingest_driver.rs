@@ -1,20 +1,24 @@
-//! Adapters wiring [`crate::ingest`] to the rest of the world:
-//! the global [`IngestState`], entry points for the mpv event thread,
-//! and the side-channel callbacks (display scale, window pixels,
-//! shutdown) that don't flow through the coordinator queue.
+//! Adapters wiring [`crate::ingest`] to the rest of the world.
+//!
+//! These are the entry points that feed what mpv and the window report into
+//! one coordinator's [`IngestState`], and [`MpvIngestion`], the threads that
+//! feed it for as long as playback runs.
 
-use std::sync::OnceLock;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use jfn_mpv::{Event, PropertyValue};
-use jfn_platform_abi::{ExtentError, LogicalSize, Scale, WindowStateError};
+use jfn_color::Rgb;
+use jfn_mpv::{Event, FIRE_AND_FORGET_REPLY, Handle, PropertyValue};
+use jfn_platform_abi::{DisplayBackend, ExtentError, LogicalSize, Scale, WindowStateError};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::watch;
 
-use crate::ffi::post as post_input;
+use crate::coordinator::CoordinatorHandle;
 use crate::ingest::{
-    IngestCtx, IngestOut, IngestState, extent_at, ingest_event_for_ffi, ingest_property_for_ffi,
+    IngestCtx, IngestOut, extent_at, ingest_event_for_ffi, ingest_property_for_ffi,
 };
 
 pub use crate::ingest::IngestError;
@@ -26,19 +30,6 @@ pub enum WindowModeError {
     #[error(transparent)]
     Ingest(#[from] IngestError),
 }
-
-// ---------------------------------------------------------------------
-// Globals
-// ---------------------------------------------------------------------
-
-fn state() -> &'static IngestState {
-    static STATE: OnceLock<IngestState> = OnceLock::new();
-    STATE.get_or_init(IngestState::new)
-}
-
-/// Returned by [`jfn_playback_ingest_mpv_event_owned`] as a bitfield:
-///   bit 0 — `MPV_EVENT_SHUTDOWN` reached; caller should break its loop.
-pub const INGEST_FLAG_SHUTDOWN: u8 = 1;
 
 /// The installed platform: the scale it reports, and the logical content size
 /// the OS holds where the OS is the authority for it.
@@ -54,115 +45,6 @@ impl IngestCtx for PlatformCtx<'_> {
     }
 }
 
-// ---------------------------------------------------------------------
-// Dispatch
-// ---------------------------------------------------------------------
-
-/// Returns the ingest flags and, when mpv replaced its window, the new handle.
-fn dispatch(outs: Vec<IngestOut>) -> (u8, Option<i64>) {
-    let mut flags = 0u8;
-    let mut replaced = None;
-    for o in outs {
-        match o {
-            IngestOut::Input(i) => post_input(i),
-            IngestOut::WindowHandleChanged(id) => replaced = Some(id),
-            IngestOut::WindowExtentChanged => jfn_platform_abi::notify_window_changed(),
-            IngestOut::Shutdown => flags |= INGEST_FLAG_SHUTDOWN,
-        }
-    }
-    (flags, replaced)
-}
-
-/// Hands a replaced window handle to the platform and waits for its rebind.
-async fn rebind_window(replaced: Option<i64>) {
-    if let Some(id) = replaced
-        && let Some(lease) = jfn_platform_abi::try_lease()
-    {
-        lease.platform().on_window_handle_changed(id).await;
-    }
-}
-
-// ---------------------------------------------------------------------
-// FFI
-// ---------------------------------------------------------------------
-
-/// Last known window extent — coherent (logical, physical, scale) from
-/// the most recent osd-dimensions digest.
-pub fn jfn_playback_window_extent() -> Option<jfn_platform_abi::WindowExtent> {
-    state().window_extent()
-}
-
-/// mpv's native window handle (`window-id`) as last observed. `None` before
-/// mpv's VO has created its window, and on backends where mpv embeds into a
-/// host window.
-pub fn jfn_playback_window_id() -> Option<i64> {
-    state().window_id()
-}
-
-pub async fn jfn_playback_ingest_mpv_event_owned(
-    event: &Event,
-    platform: &dyn jfn_platform_abi::Platform,
-) -> Result<u8, IngestError> {
-    let outs = ingest_event_for_ffi(event, state(), &PlatformCtx(platform))?;
-    let (flags, replaced) = dispatch(outs);
-    rebind_window(replaced).await;
-    Ok(flags)
-}
-
-pub fn jfn_playback_reconcile_window_mode() -> Result<(), WindowModeError> {
-    match reconcile_window_mode() {
-        Err(WindowModeError::WindowState(
-            WindowStateError::NoWindow | WindowStateError::WebOffsetUnstated,
-        )) => Ok(()),
-        reconciled => reconciled,
-    }
-}
-
-fn reconcile_window_mode() -> Result<(), WindowModeError> {
-    let Some(lease) = jfn_platform_abi::try_lease() else {
-        return Ok(());
-    };
-    let window = lease
-        .platform()
-        .window_owner()
-        .source()
-        .window_state()
-        .map_err(WindowModeError::WindowState)?;
-    post_window_mode(window.fullscreen, window.maximized)?;
-    Ok(())
-}
-
-fn post_window_mode(fullscreen: bool, maximized: bool) -> Result<(), IngestError> {
-    use crate::ingest::observe_id::{FULLSCREEN, WINDOW_MAX};
-    let Some(lease) = jfn_platform_abi::try_lease() else {
-        return Ok(());
-    };
-    let ctx = PlatformCtx(lease.platform());
-    // Neither property reports a replaced window, so nothing is left to await.
-    let outs =
-        ingest_property_for_ffi(FULLSCREEN, &PropertyValue::Flag(fullscreen), state(), &ctx)?;
-    let _ = dispatch(outs);
-    let outs = ingest_property_for_ffi(WINDOW_MAX, &PropertyValue::Flag(maximized), state(), &ctx)?;
-    let _ = dispatch(outs);
-    Ok(())
-}
-
-// ---------------------------------------------------------------------
-// State accessors mirroring the legacy `mpv::*` getters
-// ---------------------------------------------------------------------
-
-pub fn jfn_playback_fullscreen() -> bool {
-    state().fullscreen()
-}
-
-pub fn jfn_playback_window_maximized() -> bool {
-    state().window_maximized()
-}
-
-/// Rebuilds the window extent from the scale the platform reports now and
-/// the host's current logical content size, then wakes the window-changed
-/// subscribers. `false` when neither a logical content size nor a stored
-/// extent is available.
 #[derive(Debug, thiserror::Error)]
 pub enum RescaleError {
     #[error("window scale: {0}")]
@@ -171,260 +53,313 @@ pub enum RescaleError {
     Extent(#[from] ExtentError),
 }
 
-pub fn jfn_playback_rescale_window_extent() -> Result<bool, RescaleError> {
-    let Some(lease) = jfn_platform_abi::try_lease() else {
-        return Ok(false);
-    };
-    let plat = lease.platform();
-    let logical = match plat.mpv_host().logical_content_size() {
-        Some(logical) => logical,
-        None => match state().window_extent() {
-            Some(extent) => extent.logical(),
-            None => return Ok(false),
-        },
-    };
-    let extent = extent_at(plat.scale()?, logical)?;
-    state().set_window_extent(extent);
-    jfn_platform_abi::notify_window_changed();
-    Ok(true)
-}
+impl CoordinatorHandle {
+    /// Feeds one mpv event in; `Break` once mpv has shut down.
+    ///
+    /// # Errors
+    /// Fails when the event's window dimensions or scale do not name a window
+    /// extent, or when the event is mpv's refusal of a request.
+    pub async fn ingest_mpv_event(
+        &self,
+        event: &Event,
+        platform: &dyn jfn_platform_abi::Platform,
+    ) -> Result<ControlFlow<()>, IngestError> {
+        let outs = ingest_event_for_ffi(event, self.observed(), &PlatformCtx(platform))?;
+        let (flow, replaced) = self.dispatch(outs);
+        if let Some(id) = replaced {
+            platform.on_window_handle_changed(id).await;
+        }
+        Ok(flow)
+    }
 
-pub fn jfn_playback_display_hz() -> f64 {
-    state().display_hz()
-}
+    fn dispatch(&self, outs: Vec<IngestOut>) -> (ControlFlow<()>, Option<i64>) {
+        let mut flow = ControlFlow::Continue(());
+        let mut replaced = None;
+        for o in outs {
+            match o {
+                IngestOut::Input(i) => self.enqueue(i),
+                IngestOut::WindowHandleChanged(id) => replaced = Some(id),
+                IngestOut::WindowExtentChanged => self.window_changes().notify(),
+                IngestOut::Shutdown => flow = ControlFlow::Break(()),
+            }
+        }
+        (flow, replaced)
+    }
 
-/// Seed the display-hz cache from a synchronous probe (call only from a
-/// non-event context — sync mpv property reads from inside the event
-/// thread deadlock).
-pub fn jfn_playback_set_display_hz(hz: f64) {
-    state().set_display_hz(hz);
+    /// # Errors
+    /// Fails when the window state cannot be read, other than a window not yet
+    /// existing or stating no web offset, or when ingesting it fails.
+    pub fn reconcile_window_mode(&self) -> Result<(), WindowModeError> {
+        use crate::ingest::observe_id::{FULLSCREEN, WINDOW_MAX};
+        let Some(lease) = self.platform().lease() else {
+            return Ok(());
+        };
+        let window = match lease.platform().window_owner().source().window_state() {
+            Ok(window) => window,
+            Err(WindowStateError::NoWindow | WindowStateError::WebOffsetUnstated) => {
+                return Ok(());
+            }
+            Err(e) => return Err(WindowModeError::WindowState(e)),
+        };
+        let ctx = PlatformCtx(lease.platform());
+        for (property, value) in [
+            (FULLSCREEN, window.fullscreen),
+            (WINDOW_MAX, window.maximized),
+        ] {
+            let value = PropertyValue::Flag(value);
+            // Neither property reports a replaced window, so nothing is left to await.
+            let _ = self.dispatch(ingest_property_for_ffi(
+                property,
+                &value,
+                self.observed(),
+                &ctx,
+            )?);
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn fullscreen(&self) -> bool {
+        self.observed().fullscreen()
+    }
+
+    /// Rebuilds the window extent from the scale the platform reports now and
+    /// the host's current logical content size, then wakes the window-changed
+    /// subscribers.
+    ///
+    /// `false` when neither a logical content size nor a stored
+    /// extent is available.
+    ///
+    /// # Errors
+    /// Fails when the platform reports no scale or the size names no extent at it.
+    pub fn rescale_window_extent(&self) -> Result<bool, RescaleError> {
+        let Some(lease) = self.platform().lease() else {
+            return Ok(false);
+        };
+        let plat = lease.platform();
+        let logical = match plat.mpv_host().logical_content_size() {
+            Some(logical) => logical,
+            None => match self.observed().window_extent() {
+                Some(extent) => extent.logical(),
+                None => return Ok(false),
+            },
+        };
+        let extent = extent_at(plat.scale()?, logical)?;
+        self.observed().set_window_extent(extent);
+        self.window_changes().notify();
+        Ok(true)
+    }
+
+    #[must_use]
+    pub fn display_hz(&self) -> f64 {
+        self.observed().display_hz()
+    }
+
+    /// Sync mpv read for `display-fps`; seeds [`Self::display_hz`] from a
+    /// non-event context. Must not be called from inside an mpv event
+    /// callback — sync property reads from the event thread deadlock.
+    ///
+    /// An unavailable property leaves the rate as it was.
+    ///
+    /// # Errors
+    /// Any other mpv error for the read.
+    pub fn seed_display_hz(&self, mpv: &Handle) -> jfn_mpv::Result<()> {
+        match mpv.get_property::<f64>("display-fps") {
+            Ok(fps) => {
+                if fps > 0.0 {
+                    self.observed().set_display_hz(fps);
+                }
+                Ok(())
+            }
+            Err(e) if e.code == jfn_mpv::sys::mpv_error::MPV_ERROR_PROPERTY_UNAVAILABLE => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
-// Property observation + sync seed
+// Property observation
 // ---------------------------------------------------------------------
-
-/// Display-backend discriminant.
-///   0 = Wayland, 1 = X11, 2 = Other (macOS/Windows)
-pub const BACKEND_WAYLAND: u8 = 0;
-pub const BACKEND_X11: u8 = 1;
 
 /// Register the property observations whose IDs are dispatched by the
-/// ingest layer. Backend selection skips `osd-dimensions`, `fullscreen`,
-/// and `window-maximized` on Wayland and X11 — the app owns the toplevel
-/// there, so the host window feeds dims and mode through the native
-/// [`jfn_platform_abi::WindowSource`] (via `notify_window_changed` →
-/// `jfn_playback_reconcile_window_mode`) instead, and mpv's own properties
+/// ingest layer.
+///
+/// Backend selection skips `osd-dimensions`, `fullscreen`,
+/// `window-maximized` and `window-id` on Wayland, X11 and Windows — the
+/// app owns the toplevel there, so the host window feeds dims and mode through the native
+/// [`jfn_platform_abi::WindowSource`] (via [`jfn_platform_abi::WindowChanges`] →
+/// [`CoordinatorHandle::reconcile_window_mode`]) instead, and mpv's own properties
 /// either never change (mode) or describe an embedded child, not the
 /// window.
 ///
-/// Requires `jfn_mpv_handle_init` to have succeeded; returns false if
-/// the handle is missing.
-pub fn jfn_playback_observe_mpv_properties(backend: u8) -> bool {
-    use crate::ingest::observe_id::*;
-    use jfn_mpv::sys::mpv_format;
-
-    let Some(raw) = jfn_mpv::boot::current_raw_handle() else {
-        return false;
+/// # Errors
+/// The mpv error for the first property mpv did not observe.
+pub fn observe_mpv_properties(mpv: &Handle, backend: DisplayBackend) -> jfn_mpv::Result<()> {
+    use crate::ingest::observe_id::{
+        CACHE_STATE, CORE_IDLE, DISPLAY_FPS, DURATION, FULLSCREEN, OSD_DIMS, PAUSE,
+        PAUSED_FOR_CACHE, SEEKING, SPEED, TIME_POS, VIDEO_FRAME_INFO, VIDEO_OUT_PARAMS,
+        VIDEO_PARAMS, VIDEO_TARGET_PARAMS, WINDOW_ID, WINDOW_MAX,
     };
+    use jfn_mpv::sys::mpv_format;
 
     // window-id precedes osd-dimensions so the platform's window handle
     // resolves before the first digest asks the platform for scale.
-    let pairs: &[(u64, &std::ffi::CStr, mpv_format)] = &[
-        (WINDOW_ID, c"window-id", mpv_format::MPV_FORMAT_INT64),
-        (OSD_DIMS, c"osd-dimensions", mpv_format::MPV_FORMAT_NODE),
-        (FULLSCREEN, c"fullscreen", mpv_format::MPV_FORMAT_FLAG),
-        (PAUSE, c"pause", mpv_format::MPV_FORMAT_FLAG),
-        (TIME_POS, c"time-pos", mpv_format::MPV_FORMAT_DOUBLE),
-        (DURATION, c"duration", mpv_format::MPV_FORMAT_DOUBLE),
-        (SPEED, c"speed", mpv_format::MPV_FORMAT_DOUBLE),
-        (SEEKING, c"seeking", mpv_format::MPV_FORMAT_FLAG),
-        (DISPLAY_FPS, c"display-fps", mpv_format::MPV_FORMAT_DOUBLE),
+    let pairs = [
+        (WINDOW_ID, "window-id", mpv_format::MPV_FORMAT_INT64),
+        (OSD_DIMS, "osd-dimensions", mpv_format::MPV_FORMAT_NODE),
+        (FULLSCREEN, "fullscreen", mpv_format::MPV_FORMAT_FLAG),
+        (PAUSE, "pause", mpv_format::MPV_FORMAT_FLAG),
+        (TIME_POS, "time-pos", mpv_format::MPV_FORMAT_DOUBLE),
+        (DURATION, "duration", mpv_format::MPV_FORMAT_DOUBLE),
+        (SPEED, "speed", mpv_format::MPV_FORMAT_DOUBLE),
+        (SEEKING, "seeking", mpv_format::MPV_FORMAT_FLAG),
+        (DISPLAY_FPS, "display-fps", mpv_format::MPV_FORMAT_DOUBLE),
         (
             CACHE_STATE,
-            c"demuxer-cache-state",
+            "demuxer-cache-state",
             mpv_format::MPV_FORMAT_NODE,
         ),
-        (WINDOW_MAX, c"window-maximized", mpv_format::MPV_FORMAT_FLAG),
+        (WINDOW_MAX, "window-maximized", mpv_format::MPV_FORMAT_FLAG),
         (
             PAUSED_FOR_CACHE,
-            c"paused-for-cache",
+            "paused-for-cache",
             mpv_format::MPV_FORMAT_FLAG,
         ),
-        (CORE_IDLE, c"core-idle", mpv_format::MPV_FORMAT_FLAG),
+        (CORE_IDLE, "core-idle", mpv_format::MPV_FORMAT_FLAG),
         (
             VIDEO_FRAME_INFO,
-            c"video-frame-info",
+            "video-frame-info",
             mpv_format::MPV_FORMAT_NODE,
         ),
         // The three stages RTX status is derived from: what was decoded, what
         // the filter chain produced, and what reaches the display.
-        (VIDEO_PARAMS, c"video-params", mpv_format::MPV_FORMAT_NODE),
+        (VIDEO_PARAMS, "video-params", mpv_format::MPV_FORMAT_NODE),
         (
             VIDEO_OUT_PARAMS,
-            c"video-out-params",
+            "video-out-params",
             mpv_format::MPV_FORMAT_NODE,
         ),
         (
             VIDEO_TARGET_PARAMS,
-            c"video-target-params",
+            "video-target-params",
             mpv_format::MPV_FORMAT_NODE,
         ),
     ];
 
-    for &(id, name, fmt) in pairs {
-        if matches!(backend, BACKEND_WAYLAND | BACKEND_X11)
+    for (id, name, fmt) in pairs {
+        if backend != DisplayBackend::MacOS
             && matches!(id, OSD_DIMS | FULLSCREEN | WINDOW_MAX | WINDOW_ID)
         {
             continue;
         }
-        unsafe { jfn_mpv::sys::mpv_observe_property(raw, id, name.as_ptr(), fmt) };
+        mpv.observe_property(id, name, fmt)?;
     }
-    true
-}
-
-/// Sync mpv read for `display-fps`; seeds the `display_hz` cache from a
-/// non-event context. Must not be called from inside an mpv event
-/// callback — sync property reads from the event thread deadlock.
-///
-/// No-op if the handle isn't initialized or the property is unavailable.
-pub fn jfn_playback_seed_display_hz_sync() {
-    let Some(raw) = jfn_mpv::boot::current_raw_handle() else {
-        return;
-    };
-    let mut fps: f64 = 0.0;
-    let rc = unsafe {
-        jfn_mpv::sys::mpv_get_property(
-            raw,
-            c"display-fps".as_ptr(),
-            jfn_mpv::sys::mpv_format::MPV_FORMAT_DOUBLE,
-            &mut fps as *mut _ as *mut std::ffi::c_void,
-        )
-    };
-    if rc >= 0 && fps > 0.0 {
-        state().set_display_hz(fps);
-    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
-// Rust-owned mpv event thread
+// Rust-owned mpv event threads
 // ---------------------------------------------------------------------
 
-type FullscreenHandler = Box<dyn Fn(bool) + Send + Sync + 'static>;
-type ShutdownHandler = Box<dyn Fn() + Send + Sync + 'static>;
-
-fn fullscreen_handler_slot() -> &'static parking_lot::Mutex<Option<FullscreenHandler>> {
-    static SLOT: OnceLock<parking_lot::Mutex<Option<FullscreenHandler>>> = OnceLock::new();
-    SLOT.get_or_init(|| parking_lot::Mutex::new(None))
+#[derive(Debug, thiserror::Error)]
+pub enum IngestionStartError {
+    #[error("mpv ingest runtime: {0}")]
+    Runtime(#[source] std::io::Error),
+    #[error("mpv event thread: {0}")]
+    EventThread(#[source] std::io::Error),
+    #[error("mpv ingest thread: {0}")]
+    IngestThread(#[source] std::io::Error),
+    #[error("mpv ingest thread: {ingest}; {events}")]
+    IngestThreadAndEvents {
+        ingest: std::io::Error,
+        events: jfn_mpv::EventLoopError,
+    },
 }
 
-fn shutdown_handler_slot() -> &'static parking_lot::Mutex<Option<ShutdownHandler>> {
-    static SLOT: OnceLock<parking_lot::Mutex<Option<ShutdownHandler>>> = OnceLock::new();
-    SLOT.get_or_init(|| parking_lot::Mutex::new(None))
+#[derive(Debug, thiserror::Error)]
+pub enum IngestionError {
+    #[error(transparent)]
+    EventLoop(#[from] jfn_mpv::EventLoopError),
+    #[error("the mpv ingest thread panicked")]
+    IngestThreadPanicked,
+    #[error("{events}; {ingest}")]
+    EventLoopAndIngest {
+        events: jfn_mpv::EventLoopError,
+        ingest: Box<Self>,
+    },
 }
 
-struct EventThread {
+pub struct MpvIngestion {
     events: jfn_mpv::EventLoop,
-    join: Option<JoinHandle<()>>,
+    ingest: JoinHandle<()>,
 }
 
-fn event_thread_slot() -> &'static parking_lot::Mutex<Option<EventThread>> {
-    static SLOT: OnceLock<parking_lot::Mutex<Option<EventThread>>> = OnceLock::new();
-    SLOT.get_or_init(|| parking_lot::Mutex::new(None))
-}
+impl MpvIngestion {
+    /// Spawn the [`jfn_mpv::EventLoop`] drain thread plus the ingest
+    /// consumer thread that reads its receiver.
+    ///
+    /// # Errors
+    /// The I/O error from building the runtime or spawning either thread.
+    pub fn start(
+        mpv: Arc<Handle>,
+        playback: CoordinatorHandle,
+        theme_color: watch::Receiver<Rgb>,
+    ) -> Result<Self, IngestionStartError> {
+        // The ingest thread's private runtime; the timer is for the platform's
+        // bounded rebind to a replaced window.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(IngestionStartError::Runtime)?;
+        // Tap mpv's log before the drain thread starts consuming it, so the
+        // first d3d11vpp RTX line can't be missed.
+        if RTX_LOG_PAGE.set(playback.clone()).is_ok() {
+            jfn_mpv::set_log_observer(observe_mpv_log);
+        }
+        let (events, rx) = jfn_mpv::EventLoop::spawn(Arc::clone(&mpv))
+            .map_err(IngestionStartError::EventThread)?;
+        let ingest = thread::Builder::new()
+            .name("jfn-mpv-ingest".into())
+            .spawn(move || rt.block_on(ingest_events(rx, &mpv, &playback, theme_color)));
+        match ingest {
+            Ok(ingest) => Ok(Self { events, ingest }),
+            Err(ingest) => Err(match events.stop() {
+                Ok(()) => IngestionStartError::IngestThread(ingest),
+                Err(events) => IngestionStartError::IngestThreadAndEvents { ingest, events },
+            }),
+        }
+    }
 
-/// Install the platform fullscreen-state thunk. Invoked from the Rust
-/// event thread when the `fullscreen` property changes.
-pub fn jfn_playback_set_fullscreen_handler<F: Fn(bool) + Send + Sync + 'static>(cb: F) {
-    *fullscreen_handler_slot().lock() = Some(Box::new(cb));
-}
-
-/// Install the `MPV_EVENT_SHUTDOWN` handler.
-pub fn jfn_playback_set_shutdown_handler<F: Fn() + Send + Sync + 'static>(cb: F) {
-    *shutdown_handler_slot().lock() = Some(Box::new(cb));
-}
-
-fn invoke_fullscreen_handler(f: bool) {
-    if let Some(cb) = fullscreen_handler_slot().lock().as_ref() {
-        cb(f);
+    /// # Errors
+    /// Why ingestion ended early, or which of its threads panicked.
+    pub fn stop(self) -> Result<(), IngestionError> {
+        let events = self.events.stop();
+        let ingest = self
+            .ingest
+            .join()
+            .map_err(|_panic| IngestionError::IngestThreadPanicked);
+        match (events, ingest) {
+            (Ok(()), ingest) => ingest,
+            (Err(events), Ok(())) => Err(events.into()),
+            (Err(events), Err(ingest)) => Err(IngestionError::EventLoopAndIngest {
+                events,
+                ingest: Box::new(ingest),
+            }),
+        }
     }
 }
 
-fn invoke_shutdown_handler() {
-    if let Some(cb) = shutdown_handler_slot().lock().as_ref() {
-        cb();
-    }
-}
-
-/// Spawn the [`jfn_mpv::EventLoop`] drain thread plus the ingest
-/// consumer thread that reads its receiver and routes each event through
-/// the same path [`jfn_playback_ingest_mpv_event_owned`] uses. Returns
-/// `false` if the handle is not yet initialized or the threads are
-/// already running.
-pub fn jfn_playback_start_mpv_event_thread() -> bool {
-    let mut guard = event_thread_slot().lock();
-    if guard.is_some() {
-        return false;
-    }
-    let Some(handle) = jfn_mpv::boot::current_handle() else {
-        return false;
-    };
-    // Tap mpv's log before the drain thread starts consuming it, so the first
-    // d3d11vpp RTX line can't be missed.
-    jfn_mpv::set_log_observer(observe_mpv_log);
-    // The ingest thread's private runtime; the timer is for the platform's
-    // bounded rebind to a replaced window.
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("[playback] failed to build mpv ingest runtime: {e}");
-            return false;
-        }
-    };
-    let (events, rx) = match jfn_mpv::EventLoop::spawn(handle) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("[playback] failed to spawn mpv event loop: {e}");
-            return false;
-        }
-    };
-    let join = match thread::Builder::new()
-        .name("jfn-mpv-ingest".into())
-        .spawn(move || rt.block_on(ingest_events(rx)))
-    {
-        Ok(join) => join,
-        Err(e) => {
-            eprintln!("[playback] failed to spawn jfn-mpv-ingest thread: {e}");
-            return false;
-        }
-    };
-    *guard = Some(EventThread {
-        events,
-        join: Some(join),
-    });
-    true
-}
-
-/// Stop the drain loop, then join the ingest thread. Idempotent. An error is
-/// the panic of either thread.
-pub fn jfn_playback_stop_mpv_event_thread() -> std::thread::Result<()> {
-    let entry = event_thread_slot().lock().take();
-    let Some(mut t) = entry else { return Ok(()) };
-    let events = t.events.stop();
-    let ingest = t.join.take().map_or(Ok(()), std::thread::JoinHandle::join);
-    events.and(ingest)
-}
+/// Where [`observe_mpv_log`] sends what it reads: mpv's log observer is a plain
+/// function, so it carries nothing of its own.
+static RTX_LOG_PAGE: OnceLock<CoordinatorHandle> = OnceLock::new();
 
 /// Surface mpv's d3d11vpp RTX outcome to the web UI (Playback Info). mpv logs
 /// success at verbose and failure at warn, so forward whichever level arrives.
-/// Pushed over the same exec_js bridge used for other native->web updates;
-/// the JS side stashes it for the player's getStats().
-fn report_rtx_status_from_log(text: &str) {
+/// Pushed over the same bridge used for other native->web updates;
+/// the JS side stashes it for the player's `getStats()`.
+fn report_rtx_status_from_log(playback: &CoordinatorHandle, text: &str) {
     let push = |feature: &str, state: &str| {
-        crate::exec_js::call(&format!(
+        playback.push_script(&format!(
             "window._nativeRtxStatus&&window._nativeRtxStatus('{feature}','{state}')"
         ));
     };
@@ -449,15 +384,6 @@ fn report_rtx_status_from_log(text: &str) {
     }
 }
 
-/// Forward the demuxer's buffer figures to the web UI (Playback Info): how many
-/// bytes are queued ahead of the decoder, how much media that is, and how fast
-/// the buffer is filling.
-///
-/// mpv fires `demuxer-cache-state` on every demuxer update — far more often than
-/// a stats panel can use — so this throttles to about one push per second, which
-/// is also the window `raw-input-rate` is measured over. Fields mpv documents as
-/// "missing if unavailable" are forwarded as `null`; the JS side renders those as
-/// a dash instead of inventing a zero.
 /// Sample GPU utilisation and push it to the web UI, about once a second.
 ///
 /// Driven off `time-pos`, which ticks per frame — far more often than a stats
@@ -465,7 +391,7 @@ fn report_rtx_status_from_log(text: &str) {
 /// throttled. This is the only remaining evidence that RTX Super Resolution is
 /// doing work: the driver will not say whether it is engaged, but it cannot hide
 /// the cost.
-fn push_gpu_load() {
+fn push_gpu_load(playback: &CoordinatorHandle) {
     const MIN_INTERVAL: Duration = Duration::from_millis(1000);
     static LAST: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
 
@@ -482,7 +408,7 @@ fn push_gpu_load() {
     let Some(load) = jfn_mpv::gpu_load() else {
         return;
     };
-    crate::exec_js::call(&format!(
+    playback.push_script(&format!(
         "window._nativeGpuLoad&&window._nativeGpuLoad({},{})",
         load.gpu, load.memory
     ));
@@ -541,7 +467,7 @@ struct VideoPipeline {
 static PIPELINE: parking_lot::Mutex<Option<VideoPipeline>> = parking_lot::Mutex::new(None);
 
 /// Fold one stage's update in and push the whole pipeline to the web UI.
-fn push_video_pipeline(id: u64, value: &PropertyValue) {
+fn push_video_pipeline(playback: &CoordinatorHandle, mpv: &Handle, id: u64, value: &PropertyValue) {
     use crate::ingest::observe_id::{VIDEO_OUT_PARAMS, VIDEO_PARAMS, VIDEO_TARGET_PARAMS};
 
     let PropertyValue::Node(node) = value else {
@@ -557,14 +483,16 @@ fn push_video_pipeline(id: u64, value: &PropertyValue) {
             VIDEO_TARGET_PARAMS => pipeline.target = stage,
             _ => return,
         }
-        pipeline.clone()
+        let snapshot = pipeline.clone();
+        drop(guard);
+        snapshot
     };
-    apply_rtx_scaling_decision(&snapshot);
+    apply_rtx_scaling_decision(mpv, &snapshot);
 
-    let Some(json) = jfn_js_json::to_js_json(&snapshot) else {
+    let Ok(json) = jfn_js_json::to_js_json(&snapshot) else {
         return;
     };
-    crate::exec_js::call(&format!(
+    playback.push_script(&format!(
         "window._nativeVideoPipeline&&window._nativeVideoPipeline({json})"
     ));
 }
@@ -585,7 +513,7 @@ fn push_video_pipeline(id: u64, value: &PropertyValue) {
 /// No-op unless Super Resolution is enabled and an NVIDIA GPU was found, and the
 /// filter is only reconfigured when the decision actually changes, so a resize
 /// that does not cross the threshold costs nothing.
-fn apply_rtx_scaling_decision(pipeline: &VideoPipeline) {
+fn apply_rtx_scaling_decision(mpv: &Handle, pipeline: &VideoPipeline) {
     static APPLIED: parking_lot::Mutex<Option<bool>> = parking_lot::Mutex::new(None);
 
     let (Some(scaled), Some(plain)) = (
@@ -616,13 +544,10 @@ fn apply_rtx_scaling_decision(pipeline: &VideoPipeline) {
     }
 
     let vf = if want_scaling { scaled } else { plain };
-    let Ok(name) = std::ffi::CString::new("vf") else {
+    if let Err(error) = mpv.set_property_string_async(FIRE_AND_FORGET_REPLY, "vf", vf) {
+        tracing::warn!(target: "mpv", "RTX Super Resolution scaling not switched: {error}");
         return;
-    };
-    let Ok(value) = std::ffi::CString::new(vf) else {
-        return;
-    };
-    unsafe { jfn_mpv::api::jfn_mpv_set_property_string_async(name.as_ptr(), value.as_ptr()) };
+    }
     if want_scaling {
         tracing::info!(
             target: "mpv",
@@ -651,7 +576,16 @@ struct BufferStats {
     idle: bool,
 }
 
-fn push_buffer_stats(value: &PropertyValue) {
+/// Forward the demuxer's buffer figures to the web UI (Playback Info): how many
+/// bytes are queued ahead of the decoder, how much media that is, and how fast
+/// the buffer is filling.
+///
+/// mpv fires `demuxer-cache-state` on every demuxer update — far more often than
+/// a stats panel can use — so this throttles to about one push per second, which
+/// is also the window `raw-input-rate` is measured over. Fields mpv documents as
+/// "missing if unavailable" are forwarded as `null`; the JS side renders those as
+/// a dash instead of inventing a zero.
+fn push_buffer_stats(playback: &CoordinatorHandle, value: &PropertyValue) {
     const MIN_INTERVAL: Duration = Duration::from_millis(900);
     static LAST: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
 
@@ -689,10 +623,10 @@ fn push_buffer_stats(value: &PropertyValue) {
     };
     // Emitted into JS source, so it goes through the JS-safe encoder rather
     // than plain JSON.
-    let Some(json) = jfn_js_json::to_js_json(&payload) else {
+    let Ok(json) = jfn_js_json::to_js_json(&payload) else {
         return;
     };
-    crate::exec_js::call(&format!(
+    playback.push_script(&format!(
         "window._nativeBufferStats&&window._nativeBufferStats({json})"
     ));
 }
@@ -702,13 +636,13 @@ fn push_buffer_stats(value: &PropertyValue) {
 /// Playback Info shows "Unsupported" rather than a misleading "On". Driven off the
 /// first `time-pos` tick, by which point a file is playing and the CEF page —
 /// which renders the player UI itself — is guaranteed loaded, so the push lands.
-fn push_rtx_skip_status_once() {
+fn push_rtx_skip_status_once(playback: &CoordinatorHandle) {
     static PUSHED: AtomicBool = AtomicBool::new(false);
     if PUSHED.swap(true, Ordering::Relaxed) {
         return;
     }
     let push = |feature: &str| {
-        crate::exec_js::call(&format!(
+        playback.push_script(&format!(
             "window._nativeRtxStatus&&window._nativeRtxStatus('{feature}','unsupported')"
         ));
     };
@@ -724,49 +658,87 @@ fn push_rtx_skip_status_once() {
 /// messages straight to tracing rather than to consumers, but mpv's log is the
 /// only place `d3d11vpp` reports whether RTX actually engaged, so tap it here.
 fn observe_mpv_log(msg: &jfn_mpv::LogMessage) {
-    report_rtx_status_from_log(&msg.text);
+    if let Some(playback) = RTX_LOG_PAGE.get() {
+        report_rtx_status_from_log(playback, &msg.text);
+    }
+}
+
+/// Feeds the Playback Info panel from the property changes it is drawn from.
+fn push_stats(playback: &CoordinatorHandle, mpv: &Handle, id: u64, value: &PropertyValue) {
+    use crate::ingest::observe_id::{
+        CACHE_STATE, TIME_POS, VIDEO_OUT_PARAMS, VIDEO_PARAMS, VIDEO_TARGET_PARAMS,
+    };
+    match id {
+        TIME_POS => {
+            push_rtx_skip_status_once(playback);
+            push_gpu_load(playback);
+        }
+        CACHE_STATE => push_buffer_stats(playback, value),
+        VIDEO_PARAMS | VIDEO_OUT_PARAMS | VIDEO_TARGET_PARAMS => {
+            push_video_pipeline(playback, mpv, id, value);
+        }
+        _ => {}
+    }
 }
 
 /// Body of the ingest thread. It makes synchronous platform calls, so it
 /// keeps its own thread; the body is one async loop on that thread's private
 /// runtime.
-async fn ingest_events(mut rx: UnboundedReceiver<Event>) {
-    while let Some(event) = rx.recv().await {
-        if let Event::PropertyChange { id, ref value, .. } = event {
-            if id == crate::ingest::observe_id::FULLSCREEN
-                && let PropertyValue::Flag(f) = value
-            {
-                invoke_fullscreen_handler(*f);
+///
+/// Nothing mpv reports ends the app but its own shutdown: a subtitle file that
+/// does not load or a refused seek is logged and playback goes on.
+async fn ingest_events(
+    mut events: UnboundedReceiver<Event>,
+    mpv: &Handle,
+    playback: &CoordinatorHandle,
+    mut theme_color: watch::Receiver<Rgb>,
+) {
+    theme_color.mark_changed();
+    loop {
+        let event = tokio::select! {
+            Ok(()) = theme_color.changed() => {
+                let color = theme_color.borrow_and_update().to_string();
+                if let Err(error) =
+                    mpv.set_property_string_async(FIRE_AND_FORGET_REPLY, "background-color", &color)
+                {
+                    tracing::warn!(target: "mpv", "background color: {error}");
+                }
+                continue;
             }
-            if id == crate::ingest::observe_id::TIME_POS {
-                push_rtx_skip_status_once();
-                push_gpu_load();
-            }
-            if id == crate::ingest::observe_id::CACHE_STATE {
-                push_buffer_stats(value);
-            }
-            if matches!(
-                id,
-                crate::ingest::observe_id::VIDEO_PARAMS
-                    | crate::ingest::observe_id::VIDEO_OUT_PARAMS
-                    | crate::ingest::observe_id::VIDEO_TARGET_PARAMS
-            ) {
-                push_video_pipeline(id, value);
-            }
-        }
-        let Some(lease) = jfn_platform_abi::try_lease() else {
+            event = events.recv() => event,
+        };
+        let Some(event) = event else {
+            playback.shutdown().request();
             return;
         };
-        match ingest_event_for_ffi(&event, state(), &PlatformCtx(lease.platform())) {
-            Ok(outs) => {
-                let (flags, replaced) = dispatch(outs);
-                rebind_window(replaced).await;
-                if flags & INGEST_FLAG_SHUTDOWN != 0 {
-                    invoke_shutdown_handler();
-                    return;
-                }
+        let Some(lease) = playback.platform().lease() else {
+            return;
+        };
+        if let Event::PropertyChange { id, ref value, .. } = event {
+            if id == crate::ingest::observe_id::FULLSCREEN
+                && let PropertyValue::Flag(fullscreen) = *value
+                && let Err(error) = lease.platform().set_fullscreen(fullscreen)
+            {
+                playback.shutdown().report(&error);
             }
-            Err(e) => tracing::error!(target: "mpv", "{e}"),
+            push_stats(playback, mpv, id, value);
+        }
+        match playback.ingest_mpv_event(&event, lease.platform()).await {
+            Ok(ControlFlow::Continue(()))
+            | Err(IngestError::Scale(
+                WindowStateError::NoWindow | WindowStateError::WebOffsetUnstated,
+            )) => {}
+            Ok(ControlFlow::Break(())) => {
+                tracing::info!(target: "mpv", "MPV_EVENT_SHUTDOWN received");
+                playback.shutdown().request();
+                return;
+            }
+            // mpv logs the refusal itself; a track that is already gone or a
+            // seek before the file is open is routine.
+            Err(error @ IngestError::Refused(_)) => {
+                tracing::debug!(target: "mpv", "{error}");
+            }
+            Err(error) => tracing::warn!(target: "mpv", "event not taken: {error}"),
         }
     }
 }

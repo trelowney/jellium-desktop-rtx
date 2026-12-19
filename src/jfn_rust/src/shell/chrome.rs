@@ -1,54 +1,8 @@
-//! The titlebar view and the state the rest of the process pushes into it.
-
-use parking_lot::Mutex;
-
-use crate::shell::state::ChromeInputs;
-
-static INPUTS: Mutex<ChromeInputs> = Mutex::new(ChromeInputs {
-    video_active: false,
-    osd_visible: false,
-});
-
-type Listener = Box<dyn Fn(ChromeInputs) + Send + Sync>;
-
-static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
-
-pub fn inputs() -> ChromeInputs {
-    *INPUTS.lock()
-}
-
-/// Registered once by `shell_start`; fired on every change.
-pub fn set_listener(f: Listener) {
-    *LISTENER.lock() = Some(f);
-}
-
-/// jellyfin-web's video OSD visibility, pushed from `jfn_playback::chrome`.
-pub fn set_osd_visible(visible: bool) {
-    update(|i| i.osd_visible = visible);
-}
-
-/// jellyfin-web is playing video, pushed from `jfn_playback::chrome`.
-pub fn set_video_active(active: bool) {
-    update(|i| i.video_active = active);
-}
-
-fn update(f: impl FnOnce(&mut ChromeInputs)) {
-    let changed = {
-        let mut inputs = INPUTS.lock();
-        let before = *inputs;
-        f(&mut inputs);
-        (*inputs != before).then_some(*inputs)
-    };
-    if let Some(now) = changed
-        && let Some(l) = LISTENER.lock().as_ref()
-    {
-        l(now);
-    }
-}
-
 use iced_core::{Alignment, Element, Length, Point, Rectangle, Size, mouse};
 use iced_widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced_widget::{Widget as _, button, container, row, space};
+use jfn_platform_abi::PlatformLease;
+use jfn_playback::Shutdown;
 
 use crate::shell::theme::{self, Theme};
 
@@ -81,16 +35,22 @@ enum Icon {
 }
 
 /// The widget tree holds only the three window controls, which act on release
-/// like every button. Dragging and resizing are press gestures and never reach
+/// like every button.
+///
+/// Dragging and resizing are press gestures and never reach
 /// the tree — `jfn_input::ShellInput::window_gesture` performs them.
-#[derive(Default)]
-pub struct Titlebar;
+pub struct Titlebar {
+    platform: PlatformLease,
+    shutdown: Shutdown,
+}
 
 impl Titlebar {
-    pub fn new() -> Titlebar {
-        Titlebar
+    #[must_use]
+    pub const fn new(platform: PlatformLease, shutdown: Shutdown) -> Self {
+        Self { platform, shutdown }
     }
 
+    #[must_use]
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let height = Length::Fixed(jfn_platform_abi::TITLEBAR_LOGICAL_HEIGHT as f32);
         container(
@@ -118,14 +78,11 @@ impl Titlebar {
     }
 
     pub fn update(&mut self, message: Message) {
-        if let Message::Close = message {
-            jfn_playback::shutdown::jfn_shutdown_initiate();
+        if matches!(message, Message::Close) {
+            self.shutdown.request();
             return;
         }
-        let Some(lease) = jfn_platform_abi::try_lease() else {
-            return;
-        };
-        let Some(controls) = lease.platform().titlebar_controls() else {
+        let Some(controls) = self.platform.platform().titlebar_controls() else {
             return;
         };
         match message {
@@ -173,9 +130,9 @@ impl<Message> canvas::Program<Message, Theme, iced_wgpu::Renderer> for Icon {
             .with_color(theme::CHROME_TEXT)
             .with_width(ICON_STROKE);
         let path = match self {
-            Icon::Minimize => Path::line(Point::new(1.0, 6.0), Point::new(10.0, 6.0)),
-            Icon::Maximize => Path::rectangle(Point::new(1.5, 1.5), Size::new(8.0, 8.0)),
-            Icon::Close => Path::new(|b| {
+            Self::Minimize => Path::line(Point::new(1.0, 6.0), Point::new(10.0, 6.0)),
+            Self::Maximize => Path::rectangle(Point::new(1.5, 1.5), Size::new(8.0, 8.0)),
+            Self::Close => Path::new(|b| {
                 b.move_to(Point::new(1.5, 1.5));
                 b.line_to(Point::new(9.5, 9.5));
                 b.move_to(Point::new(9.5, 1.5));

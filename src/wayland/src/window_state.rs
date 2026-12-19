@@ -8,7 +8,7 @@ use crate::scale::Scale120;
 use crate::wl_ops;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WindowSize {
+pub struct WindowSize {
     w: i32,
     h: i32,
 }
@@ -18,17 +18,17 @@ impl WindowSize {
         (w > 0 && h > 0).then_some(Self { w, h })
     }
 
-    pub(crate) fn w(self) -> i32 {
+    pub(crate) const fn w(self) -> i32 {
         self.w
     }
 
-    pub(crate) fn h(self) -> i32 {
+    pub(crate) const fn h(self) -> i32 {
         self.h
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WindowMode {
+pub enum WindowMode {
     Floating,
     /// Compositor-tiled (snapped). Like Maximized/Fullscreen the size is
     /// compositor-dictated, so it must not feed the floating restore size.
@@ -38,8 +38,8 @@ pub(crate) enum WindowMode {
 }
 
 impl WindowMode {
-    pub(crate) fn uses_floating_restore(self) -> bool {
-        matches!(self, WindowMode::Floating)
+    pub(crate) const fn uses_floating_restore(self) -> bool {
+        matches!(self, Self::Floating)
     }
 }
 
@@ -52,16 +52,16 @@ struct WindowExtent {
     mode: WindowMode,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
-pub(crate) enum BuildError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BuildError {
     #[error(transparent)]
     Unrepresentable(#[from] Unrepresentable),
     #[error("physical {w}x{h} has an axis below one pixel")]
     BelowOnePixel { w: i32, h: i32 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
-pub(crate) enum PublishError {
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PublishError {
     #[error("window extent {w}x{h}: {source}")]
     Extent {
         w: c_int,
@@ -70,7 +70,7 @@ pub(crate) enum PublishError {
         source: BuildError,
     },
     #[error("window state placement: {0}")]
-    Placement(#[from] Unrepresentable),
+    Placement(#[from] wl_ops::PlacementError),
 }
 
 impl WindowExtent {
@@ -97,7 +97,7 @@ impl WindowExtent {
 }
 
 impl WindowExtent {
-    fn same_size(&self, other: &WindowExtent) -> bool {
+    fn same_size(&self, other: &Self) -> bool {
         self.logical == other.logical
             && self.physical == other.physical
             && self.scale == other.scale
@@ -113,7 +113,7 @@ enum Titlebar {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the published window state has moved on")]
-pub(crate) struct Superseded;
+pub struct Superseded;
 
 struct Inner {
     scale: Option<Scale120>,
@@ -136,13 +136,13 @@ impl Inner {
     }
 }
 
-pub(crate) struct WindowState {
+pub struct WindowState {
     inner: RwLock<Inner>,
 }
 
 /// A coherent view of the window geometry from one lock acquisition.
 #[derive(Clone, Copy)]
-pub(crate) struct PublishedWindow {
+pub struct PublishedWindow {
     logical: WindowSize,
     physical: WindowSize,
     scale: Scale,
@@ -162,23 +162,23 @@ impl PublishedWindow {
         })
     }
 
-    pub(crate) fn web_top(&self) -> Option<c_int> {
+    pub(crate) const fn web_top(&self) -> Option<c_int> {
         self.web_top
     }
 
-    pub(crate) fn logical(&self) -> WindowSize {
+    pub(crate) const fn logical(&self) -> WindowSize {
         self.logical
     }
 
-    pub(crate) fn physical(&self) -> WindowSize {
+    pub(crate) const fn physical(&self) -> WindowSize {
         self.physical
     }
 
-    pub(crate) fn scale(&self) -> Scale {
+    pub(crate) const fn scale(&self) -> Scale {
         self.scale
     }
 
-    pub(crate) fn mode(&self) -> WindowMode {
+    pub(crate) const fn mode(&self) -> WindowMode {
         self.mode
     }
 }
@@ -220,14 +220,16 @@ impl WindowState {
         if st.basis != basis {
             return Err(Superseded);
         }
-        Ok(f())
+        let r = f();
+        drop(st);
+        Ok(r)
     }
 
     pub(crate) fn representable(&self, logical: WindowSize) -> Result<(), BuildError> {
-        match self.inner.read().scale {
-            Some(scale) => WindowExtent::build(logical, scale, WindowMode::Floating, 0).map(|_| ()),
-            None => Ok(()),
-        }
+        let scale = self.inner.read().scale;
+        scale.map_or(Ok(()), |scale| {
+            WindowExtent::build(logical, scale, WindowMode::Floating, 0).map(|_| ())
+        })
     }
 
     pub(crate) fn stated_scale(&self) -> Option<Scale120> {
@@ -242,29 +244,13 @@ impl WindowState {
             let st = self.inner.read();
             st.extent.map(|e| e.scale).or(st.scale)
         };
-        match stated {
-            Some(scale) => scale.scale(),
-            None => {
+        stated.map_or_else(
+            || {
                 let mut st = self.inner.write();
                 crate::scale::unstated(&mut st.unstated).scale()
-            }
-        }
-    }
-
-    /// Records [`crate::scale::unstated`] as the scale this backend states, for
-    /// the one session where no source will ever state one: no
-    /// `wp_fractional_scale_manager_v1` to send `preferred_scale`, and an
-    /// output probe that answered nothing.
-    ///
-    /// [`WindowState::stated_scale`] and [`WindowState::publish`] read the
-    /// scale, not the absence, so this is where the absence stops for them.
-    /// Records nothing when a scale is already held.
-    pub(crate) fn resolve_unstated_scale(&self) {
-        let mut st = self.inner.write();
-        if st.scale.is_some() {
-            return;
-        }
-        st.scale = Some(crate::scale::unstated(&mut st.unstated));
+            },
+            super::scale::Scale120::scale,
+        )
     }
 
     pub(crate) fn publish(
@@ -320,7 +306,7 @@ impl WindowState {
         &self,
         rt: &'static WlRuntime,
         present: bool,
-    ) -> Result<(), Unrepresentable> {
+    ) -> Result<(), wl_ops::PlacementError> {
         let decorations = rt.root().effective_decorations();
         let (fullscreen, changed) = {
             let mut st = self.inner.write();
@@ -347,13 +333,13 @@ impl WindowState {
         rt: &'static WlRuntime,
         fullscreen: bool,
         changed: bool,
-    ) -> Result<(), Unrepresentable> {
+    ) -> Result<(), wl_ops::PlacementError> {
         let placed = if rt.try_core().is_some() {
             wl_ops::on_configure(rt, fullscreen)
         } else {
             Ok(())
         };
-        jfn_platform_abi::notify_window_changed();
+        rt.playback().window_changes().notify();
         if changed && let Some(menu) = rt.menu() {
             menu.window_changed();
         }
@@ -392,10 +378,6 @@ impl WindowState {
     }
 }
 
-pub(crate) fn feed_suspended(suspended: bool) {
-    jfn_playback::lifecycle::jfn_lifecycle_set_visible(!suspended);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,30 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_will_state_no_scale_reports_and_publishes_one() {
+    fn a_session_that_states_no_scale_reports_one_and_publishes_none() {
         let st = WindowState::new();
         assert_eq!(st.stated_scale(), None);
-        st.resolve_unstated_scale();
-        let resolved = st.stated_scale();
-        assert_eq!(resolved.map(Scale120::scale), Some(st.scale()));
-        assert!(resolved.is_some());
-        let Some(logical) = WindowSize::new(1280, 720) else {
-            return;
-        };
-        let Some(scale) = resolved else {
-            return;
-        };
-        assert!(WindowExtent::build(logical, scale, WindowMode::Floating, 1).is_ok());
-    }
-
-    #[test]
-    fn a_resolved_absence_never_displaces_a_stated_scale() {
-        let st = WindowState::new();
-        let Some(stated) = wire(180) else {
-            return;
-        };
-        st.report_scale(stated);
-        st.resolve_unstated_scale();
-        assert_eq!(st.stated_scale(), Some(stated));
+        assert_eq!(st.scale(), Scale::ONE);
+        assert_eq!(st.stated_scale(), None);
     }
 }

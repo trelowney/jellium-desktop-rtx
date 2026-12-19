@@ -1,37 +1,67 @@
 //! KDE/KWin per-window titlebar color support.
 
 use parking_lot::Mutex;
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use wayland_protocols_plasma::server_decoration_palette::client::org_kde_kwin_server_decoration_palette::OrgKdeKwinServerDecorationPalette;
 
 const COLOR_SCHEME_TEMPLATE: &str = include_str!("kde_palette_template.ini");
 
-struct PaletteState {
-    colors_dir: PathBuf,
-    current_path: Option<CString>,
+#[derive(Debug, thiserror::Error)]
+pub enum PaletteError {
+    #[error("XDG_RUNTIME_DIR is not set, so the color scheme has no directory")]
+    RuntimeDirUnset,
+    #[error("color scheme {}: {source}", .path.display())]
+    File {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("color scheme path {} is not UTF-8", .0.display())]
+    PathEncoding(PathBuf),
+    #[error("a titlebar color was asked for before the color scheme directory exists")]
+    Uninitialized,
 }
 
-pub(crate) struct Palette {
+struct PaletteState {
+    colors_dir: PathBuf,
+    current_path: Option<PathBuf>,
+}
+
+impl PaletteState {
+    fn remove_current(&mut self) -> Result<(), PaletteError> {
+        let Some(path) = self.current_path.take() else {
+            return Ok(());
+        };
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed.map_err(|source| PaletteError::File { path, source }),
+        }
+    }
+}
+
+pub struct Palette {
     state: Mutex<Option<PaletteState>>,
 }
 
 impl Palette {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             state: Mutex::new(None),
         }
     }
 }
 
-fn write_color_scheme(r: u8, g: u8, b: u8, path: &std::path::Path) -> std::io::Result<()> {
-    let bg = format!("{},{},{}", r, g, b);
+fn write_color_scheme(r: u8, g: u8, b: u8, path: &Path) -> io::Result<()> {
+    let bg = format!("{r},{g},{b}");
 
     // BT.709 luminance — choose readable foreground.
-    let lum =
-        0.2126 * (r as f64 / 255.0) + 0.7152 * (g as f64 / 255.0) + 0.0722 * (b as f64 / 255.0);
+    let lum = 0.0722f64.mul_add(
+        f64::from(b) / 255.0,
+        0.7152f64.mul_add(f64::from(g) / 255.0, 0.2126 * (f64::from(r) / 255.0)),
+    );
     let active_fg = if lum < 0.5 { "252,252,252" } else { "35,38,41" };
     let inactive_fg = if lum < 0.5 { "126,126,126" } else { "35,38,41" };
 
@@ -44,86 +74,62 @@ fn write_color_scheme(r: u8, g: u8, b: u8, path: &std::path::Path) -> std::io::R
     fs::write(path, content)
 }
 
-fn make_colors_dir() -> Option<PathBuf> {
-    let runtime = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(s) if !s.is_empty() => s,
-        _ => return None,
-    };
-    let mut dir = PathBuf::from(runtime);
-    dir.push("jellium-desktop");
-    if let Err(e) = fs::create_dir_all(&dir) {
-        tracing::warn!("kde_palette: mkdir {} failed: {}", dir.display(), e);
-        return None;
+fn make_colors_dir() -> Result<PathBuf, PaletteError> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .ok_or(PaletteError::RuntimeDirUnset)?;
+    let dir = PathBuf::from(runtime).join("jellium-desktop");
+    let made = fs::create_dir_all(&dir)
+        .and_then(|()| fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)));
+    match made {
+        Ok(()) => Ok(dir),
+        Err(source) => Err(PaletteError::File { path: dir, source }),
     }
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    Some(dir)
 }
 
-pub(crate) fn init(rt: &crate::runtime::WlRuntime) -> bool {
-    if rt.palette().state.lock().is_some() {
-        return true;
-    }
-    let Some(colors_dir) = make_colors_dir() else {
-        return false;
-    };
+pub fn init(rt: &crate::runtime::WlRuntime) -> Result<(), PaletteError> {
+    let colors_dir = make_colors_dir()?;
     *rt.palette().state.lock() = Some(PaletteState {
         colors_dir,
         current_path: None,
     });
-    true
+    Ok(())
 }
 
-pub(crate) fn set_color(
-    rt: &'static crate::runtime::WlRuntime,
-    r: u8,
-    g: u8,
-    b: u8,
-    hex: &std::ffi::CStr,
-) {
-    let hex_str = match hex.to_str() {
-        Ok(s) if s.len() == 7 && s.starts_with('#') => &s[1..],
-        _ => return,
-    };
+pub fn set_color(
+    rt: &crate::runtime::WlRuntime,
+    titlebar: &OrgKdeKwinServerDecorationPalette,
+    color: jfn_color::Rgb,
+) -> Result<(), PaletteError> {
+    let [_, r, g, b] = color.packed().to_be_bytes();
 
     let mut guard = rt.palette().state.lock();
-    let state = match guard.as_mut() {
-        Some(s) => s,
-        None => return,
+    let state = guard.as_mut().ok_or(PaletteError::Uninitialized)?;
+
+    let path = state
+        .colors_dir
+        .join(format!("JelliumDesktop-{:06x}.colors", color.packed()));
+    if state.current_path.as_ref() == Some(&path) {
+        return Ok(());
+    }
+    let Some(name) = path.to_str().map(str::to_owned) else {
+        return Err(PaletteError::PathEncoding(path));
     };
 
-    let mut new_path = state.colors_dir.clone();
-    new_path.push(format!("JelliumDesktop-{}.colors", hex_str));
-
-    let new_path_c = match CString::new(new_path.as_os_str().as_encoded_bytes()) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    if state.current_path.as_ref() == Some(&new_path_c) {
-        return;
+    if let Err(source) = write_color_scheme(r, g, b, &path) {
+        return Err(PaletteError::File { path, source });
     }
-
-    if let Err(e) = write_color_scheme(r, g, b, &new_path) {
-        tracing::warn!("kde_palette: write {} failed: {}", new_path.display(), e);
-        return;
-    }
-
-    if let Some(old) = state.current_path.take() {
-        let old_path = std::path::Path::new(std::ffi::OsStr::from_bytes(old.as_bytes()));
-        let _ = fs::remove_file(old_path);
-    }
-
-    rt.root().set_titlebar_palette(&new_path);
-    state.current_path = Some(new_path_c);
+    state.remove_current()?;
+    state.current_path = Some(path);
+    drop(guard);
+    titlebar.set_palette(name);
+    Ok(())
 }
 
-pub(crate) fn post_window_cleanup(rt: &crate::runtime::WlRuntime) {
-    let mut guard = rt.palette().state.lock();
-    let state = match guard.as_mut() {
-        Some(s) => s,
-        None => return,
-    };
-    if let Some(old) = state.current_path.take() {
-        let old_path = std::path::Path::new(std::ffi::OsStr::from_bytes(old.as_bytes()));
-        let _ = fs::remove_file(old_path);
-    }
+pub fn post_window_cleanup(rt: &crate::runtime::WlRuntime) -> Result<(), PaletteError> {
+    rt.palette()
+        .state
+        .lock()
+        .as_mut()
+        .map_or(Ok(()), PaletteState::remove_current)
 }

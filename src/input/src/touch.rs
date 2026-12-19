@@ -53,6 +53,7 @@ impl Default for Touches {
 }
 
 impl Touches {
+    #[must_use]
     pub const fn new() -> Self {
         Self { owners: Vec::new() }
     }
@@ -63,14 +64,12 @@ impl Touches {
     pub fn route(&mut self, id: i32, phase: TouchPhase, hit: Option<ShellHit>) -> Delivery {
         match phase {
             TouchPhase::Pressed => self.press(id, hit),
-            TouchPhase::Moved => match self.owner(id) {
-                Some(owner) => deliver(owner, phase),
-                None => Delivery::Drop,
-            },
-            TouchPhase::Released | TouchPhase::Cancelled => match self.take(id) {
-                Some(owner) => deliver(owner, phase),
-                None => Delivery::Drop,
-            },
+            TouchPhase::Moved => self
+                .owner(id)
+                .map_or(Delivery::Drop, |owner| deliver(owner, phase)),
+            TouchPhase::Released | TouchPhase::Cancelled => self
+                .take(id)
+                .map_or(Delivery::Drop, |owner| deliver(owner, phase)),
         }
     }
 
@@ -110,7 +109,7 @@ impl Touches {
     }
 }
 
-fn deliver(owner: Owner, phase: TouchPhase) -> Delivery {
+const fn deliver(owner: Owner, phase: TouchPhase) -> Delivery {
     match owner {
         Owner::Web => Delivery::Web(phase),
         Owner::Shell => Delivery::ShellButton(phase),

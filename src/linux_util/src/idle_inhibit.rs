@@ -4,59 +4,60 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use zbus::Connection;
 use zbus::OwnedFd as ZOwnedFd;
 
-const LEVEL_SYSTEM: u32 = 1;
-const LEVEL_DISPLAY: u32 = 2;
+use jfn_platform_abi::IdleInhibitLevel;
 
-fn what_for(level: u32) -> Option<&'static str> {
-    match level {
-        LEVEL_SYSTEM => Some("sleep"),
-        LEVEL_DISPLAY => Some("idle:sleep"),
-        _ => None,
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum IdleInhibitError {
+    #[error("system bus connection: {0}")]
+    Connect(#[source] zbus::Error),
+    #[error("logind Inhibit call: {0}")]
+    Inhibit(#[source] zbus::Error),
+    #[error("logind Inhibit reply holds no descriptor: {0}")]
+    Reply(#[source] zbus::Error),
 }
 
-pub fn set(level: u32) {
-    crate::dbus::inhibit(level);
-}
-
-pub(crate) async fn run(mut rx: UnboundedReceiver<u32>) {
+/// Holds the newest level asked for until the sender is gone. A level logind
+/// does not grant is logged: the screen may then sleep, playback goes on.
+pub async fn run(mut rx: UnboundedReceiver<IdleInhibitLevel>) {
     let mut bus: Option<Connection> = None;
     let mut held: Option<OwnedFd> = None;
     while let Some(level) = rx.recv().await {
         drop(held.take());
-        let Some(what) = what_for(level) else {
-            continue;
+        let what = match level {
+            IdleInhibitLevel::System => "sleep",
+            IdleInhibitLevel::Display => "idle:sleep",
+            IdleInhibitLevel::None => continue,
         };
-
-        if bus.is_none() {
-            match Connection::system().await {
-                Ok(c) => bus = Some(c),
-                Err(e) => {
-                    tracing::error!("idle_inhibit: system bus connect failed: {}", e);
-                    continue;
-                }
-            }
-        }
-        let Some(conn) = bus.as_ref() else {
-            continue;
-        };
-
-        let reply = conn
-            .call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
-                "Inhibit",
-                &(what, "Jellium Desktop", "Media playback", "block"),
-            )
-            .await;
-        match reply {
-            Ok(msg) => match msg.body().deserialize::<ZOwnedFd>() {
-                Ok(fd) => held = Some(fd.into()),
-                Err(e) => tracing::error!("idle_inhibit: Inhibit reply not fd: {}", e),
-            },
-            Err(e) => tracing::error!("idle_inhibit: Inhibit call failed: {}", e),
-        }
+        held = inhibit(&mut bus, what)
+            .await
+            .inspect_err(|error| tracing::warn!("idle inhibitor: {error}"))
+            .ok();
     }
     drop(held.take());
+}
+
+async fn inhibit(bus: &mut Option<Connection>, what: &str) -> Result<OwnedFd, IdleInhibitError> {
+    let conn = match bus {
+        Some(conn) => conn,
+        None => bus.insert(
+            Connection::system()
+                .await
+                .map_err(IdleInhibitError::Connect)?,
+        ),
+    };
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(what, "Jellium Desktop", "Media playback", "block"),
+        )
+        .await
+        .map_err(IdleInhibitError::Inhibit)?;
+    let fd = reply
+        .body()
+        .deserialize::<ZOwnedFd>()
+        .map_err(IdleInhibitError::Reply)?;
+    Ok(fd.into())
 }

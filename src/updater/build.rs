@@ -5,7 +5,7 @@
 //! cosmetic: an executable named like an installer/updater with no manifest is
 //! auto-flagged by UAC "Installer Detection" as needing elevation, which makes
 //! the parent app's un-elevated `CreateProcess` of it fail with os error 740
-//! (ERROR_ELEVATION_REQUIRED) and the self-update do nothing. See
+//! (`ERROR_ELEVATION_REQUIRED`) and the self-update do nothing. See
 //! `updater.manifest` for the full explanation.
 //!
 //! We also VALIDATE the manifest here (on every host): `rc.exe`/`windres` embed

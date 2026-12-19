@@ -48,7 +48,7 @@ struct State {
 }
 
 impl State {
-    fn close_on_newly_captured_left_press(
+    const fn close_on_newly_captured_left_press(
         &mut self,
         event: &Event,
         was_captured: bool,
@@ -490,10 +490,10 @@ impl<Message: Clone> SelectOverlay<'_, Message> {
 
     fn highlight_cursor(&mut self, renderer: &Renderer) -> Option<mouse::Cursor> {
         let content = self.list_bounds(renderer)?;
-        Some(mouse::Cursor::Available(highlight_point(
-            content,
-            self.total,
-            self.state.highlight,
+        let option_height = content.height / self.total as f32;
+        Some(mouse::Cursor::Available(Point::new(
+            content.center_x(),
+            option_height.mul_add(self.state.highlight as f32 + 0.5, content.y),
         )))
     }
 
@@ -534,14 +534,6 @@ impl Operation for ListBounds {
     }
 }
 
-fn highlight_point(content: Rectangle, total: usize, highlight: usize) -> Point {
-    let option_height = content.height / total as f32;
-    Point::new(
-        content.center_x(),
-        content.y + option_height * (highlight as f32 + 0.5),
-    )
-}
-
 fn activation(key: &Key) -> bool {
     matches!(key.as_ref(), Key::Named(Named::Enter))
         || matches!(key.as_ref(), Key::Character(value) if value == " ")
@@ -555,7 +547,7 @@ fn arrow(key: &Key) -> Option<Direction> {
     }
 }
 
-fn moved_index(current: usize, total: usize, direction: Direction) -> usize {
+const fn moved_index(current: usize, total: usize, direction: Direction) -> usize {
     match direction {
         Direction::Forward => (current + 1) % total,
         Direction::Backward => (current + total - 1) % total,
@@ -733,7 +725,7 @@ pub struct ScrollOffset {
 }
 
 impl ScrollOffset {
-    pub fn get(&self) -> Option<widget::operation::scrollable::AbsoluteOffset> {
+    pub const fn get(&self) -> Option<widget::operation::scrollable::AbsoluteOffset> {
         self.offset
     }
 }
@@ -760,7 +752,7 @@ impl Operation for ScrollOffset {
     }
 }
 
-pub fn scroll_offset(viewport: Id) -> ScrollOffset {
+pub const fn scroll_offset(viewport: Id) -> ScrollOffset {
     ScrollOffset {
         viewport,
         offset: None,
@@ -800,7 +792,7 @@ impl Operation for RestoreScroll {
     }
 }
 
-pub fn restore_scroll(
+pub const fn restore_scroll(
     viewport: Id,
     offset: widget::operation::scrollable::AbsoluteOffset,
 ) -> RestoreScroll {
@@ -925,12 +917,6 @@ mod tests {
     #[test]
     fn moved_select_highlight_and_enter_target_the_same_rendered_option() {
         let highlight = moved_index(1, 3, Direction::Forward);
-        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(90.0, 60.0));
-
-        assert_eq!(
-            highlight_point(bounds, 3, highlight),
-            Point::new(55.0, 70.0)
-        );
         assert_eq!(
             select_command(true, highlight, 3, &Key::Named(Named::Enter)),
             SelectCommand::Commit(highlight)

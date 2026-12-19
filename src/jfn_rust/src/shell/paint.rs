@@ -6,16 +6,20 @@
 use std::sync::Arc;
 
 use iced_core::renderer::Renderer as _;
-use iced_core::{Color, Size};
+use iced_core::{Color, Element, Size};
+use iced_runtime::user_interface::{Cache, UserInterface};
 use iced_wgpu::graphics::{Antialiasing, Shell, Viewport};
 use iced_wgpu::{Engine, Renderer};
 use jfn_gpu_paint::{FrameSize, Presented, SurfaceLost, Surfaces, Swapchain, WindowTarget};
 use jfn_platform_abi::WindowExtent;
 
+use crate::shell::theme::Theme;
+
 pub struct Painter {
     swapchain: Swapchain,
     renderer: Renderer,
     viewport: Viewport,
+    cache: Cache,
 }
 
 struct Waker(Arc<dyn Fn() + Send + Sync>);
@@ -35,12 +39,15 @@ impl iced_wgpu::graphics::shell::Notifier for Waker {
 }
 
 impl Painter {
+    /// # Errors
+    ///
+    /// Returns [`SurfaceLost`] when no swapchain can be created on `target`.
     pub fn new(
         gpu: &Arc<Surfaces>,
         target: WindowTarget,
         extent: WindowExtent,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Painter, SurfaceLost> {
+    ) -> Result<Self, SurfaceLost> {
         let swapchain = gpu.new_swapchain(target, frame_size(extent))?;
         let engine = Engine::new(
             gpu.adapter(),
@@ -58,11 +65,29 @@ impl Painter {
             },
         );
         hint_scale(&mut renderer, extent);
-        Ok(Painter {
+        Ok(Self {
             swapchain,
             renderer,
             viewport: viewport(extent),
+            cache: Cache::new(),
         })
+    }
+
+    pub fn build<'a, Message: 'a>(
+        &mut self,
+        view: Element<'a, Message, Theme, Renderer>,
+        bounds: Size,
+    ) -> UserInterface<'a, Message, Theme, Renderer> {
+        UserInterface::build(
+            view,
+            bounds,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        )
+    }
+
+    pub fn retain<Message>(&mut self, ui: UserInterface<'_, Message, Theme, Renderer>) {
+        self.cache = ui.into_cache();
     }
 
     pub fn resize(&mut self, extent: WindowExtent) {
@@ -71,17 +96,21 @@ impl Painter {
         hint_scale(&mut self.renderer, extent);
     }
 
-    pub fn renderer(&mut self) -> &mut Renderer {
+    pub const fn renderer(&mut self) -> &mut Renderer {
         &mut self.renderer
     }
 
-    pub fn viewport(&self) -> &Viewport {
+    pub const fn viewport(&self) -> &Viewport {
         &self.viewport
     }
 
     /// Acquires one frame with no gate held. A stale or occluded swapchain
     /// hands back the retry it owes instead.
-    pub fn acquire(&mut self) -> jfn_gpu_paint::Acquired {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SurfaceLost`] when the swapchain is not valid to acquire from.
+    pub fn acquire(&mut self) -> Result<jfn_gpu_paint::Acquired, SurfaceLost> {
         self.swapchain.acquire()
     }
 
@@ -101,7 +130,8 @@ impl Painter {
 }
 
 /// The swapchain size an extent names.
-pub fn frame_size(extent: WindowExtent) -> FrameSize {
+#[must_use]
+pub const fn frame_size(extent: WindowExtent) -> FrameSize {
     let physical = extent.physical();
     FrameSize {
         w: physical.w,
@@ -111,10 +141,11 @@ pub fn frame_size(extent: WindowExtent) -> FrameSize {
 
 /// The viewport an extent names: its physical size, and the platform's
 /// reported scale as iced's window scale, application scale 1.0.
+#[must_use]
 pub fn viewport(extent: WindowExtent) -> Viewport {
     let size = frame_size(extent);
     Viewport::with_physical_size(
-        Size::new(size.w.max(1) as u32, size.h.max(1) as u32),
+        Size::new(size.w.max(1).cast_unsigned(), size.h.max(1).cast_unsigned()),
         iced_core::renderer::Scale {
             window: extent.scale().as_f32(),
             application: 1.0,
@@ -171,7 +202,7 @@ mod tests {
             .into_iter()
             .map(|s| {
                 let p = LOGICAL.to_physical(s)?;
-                Ok((p.w as u32, p.h as u32))
+                Ok((p.w.cast_unsigned(), p.h.cast_unsigned()))
             })
             .collect();
         assert_eq!(sizes, expected);

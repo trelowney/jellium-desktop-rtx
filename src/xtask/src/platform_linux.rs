@@ -13,13 +13,11 @@ pub fn stage_cef(out: &Path, cef: &cef::Cef) -> Result<()> {
 }
 
 pub fn stage_mpv_scripts(out: &Path) -> Result<()> {
-    let src = paths::repo_root()
+    let src = paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if src.exists() {
-        xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&src, &out.join("mpv").join("scripts"))?;
     Ok(())
 }
 
@@ -38,7 +36,7 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
     xfs::copy_executable(&bin_src, &bin_dst)?;
 
     if args.cef_path.is_none() {
-        let cef = cef::discover(&args.external_cef)?;
+        let cef = cef::discover(args.external_cef.as_ref())?;
         xfs::copy_glob(&cef.dir, prefix, &["*.so*", "*.bin"])?;
         xfs::copy_glob(&cef.dir, prefix, &["*.pak", "*.dat"])?;
         xfs::copy_dir_recursive(&cef.dir.join("locales"), &prefix.join("locales"))?;
@@ -52,12 +50,10 @@ pub fn install(build_dir: &Path, prefix: &Path, args: &BuildArgs) -> Result<Path
         )?;
     }
 
-    let scripts_src = paths::repo_root()
+    let scripts_src = paths::repo_root()?
         .join("resources")
         .join("mpv")
         .join("scripts");
-    if scripts_src.exists() {
-        xfs::copy_dir_recursive(&scripts_src, &prefix.join("mpv").join("scripts"))?;
-    }
+    xfs::copy_dir_recursive(&scripts_src, &prefix.join("mpv").join("scripts"))?;
     Ok(prefix.to_path_buf())
 }

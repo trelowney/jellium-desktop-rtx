@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
 use jfn_gpu_paint::Surfaces;
-use jfn_platform_abi::Visibility;
+use jfn_platform_abi::{PlatformError, Visibility};
+use jfn_playback::Shutdown;
 
 use crate::layer::SurfaceRef;
 use crate::layer_actor::LayerActor;
@@ -32,9 +33,12 @@ use smithay_client_toolkit::error::GlobalError;
 use wayland_client::globals::BindError;
 
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
-use smithay_client_toolkit::shm::slot::{Buffer as SlotBuffer, SlotPool};
+use smithay_client_toolkit::shm::CreatePoolError;
+use smithay_client_toolkit::shm::slot::{
+    ActivateSlotError, Buffer as SlotBuffer, CreateBufferError, SlotPool,
+};
 use wayland_backend::client::Backend;
-use wayland_client::backend::ObjectId;
+use wayland_client::backend::{InvalidId, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -46,7 +50,7 @@ use wayland_client::protocol::{
     wl_subsurface::WlSubsurface,
     wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
@@ -61,10 +65,6 @@ const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
 
 const DRM_FORMAT_ARGB8888: u32 = fourcc(b'A', b'R', b'2', b'4');
 
-/// FS transition tolerance in texels — first paint within this of the
-/// new mpv size ends the transition.
-pub(crate) const TRANSITION_TOLERANCE_TEXELS: i32 = 32;
-
 // =====================================================================
 // Per-surface state
 // =====================================================================
@@ -72,7 +72,7 @@ pub(crate) const TRANSITION_TOLERANCE_TEXELS: i32 = 32;
 /// A layer's synchronized subsurface.
 /// The app root `wl_surface`, exposed only as a subsurface parent.
 #[derive(Clone)]
-pub(crate) struct RootParent(WlSurface);
+pub struct RootParent(WlSurface);
 
 impl RootParent {
     pub(crate) fn attach_child(
@@ -85,7 +85,7 @@ impl RootParent {
     }
 }
 
-pub(crate) struct Subsurface(WlSubsurface);
+pub struct Subsurface(WlSubsurface);
 
 impl Subsurface {
     pub(crate) fn create(
@@ -120,7 +120,7 @@ impl Subsurface {
     }
 }
 
-pub(crate) struct DmabufBuffer {
+pub struct DmabufBuffer {
     buf: WlBuffer,
     registry: &'static DmabufRegistry,
 }
@@ -143,7 +143,7 @@ impl Drop for DmabufBuffer {
     }
 }
 
-pub(crate) struct DmabufBuf {
+pub struct DmabufBuf {
     pub id: (u64, u64),
     pub w: i32,
     pub h: i32,
@@ -153,44 +153,25 @@ pub(crate) struct DmabufBuf {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum FrameBuffer<'a> {
+pub enum FrameBuffer<'a> {
     Shm(&'a SlotBuffer),
     Dmabuf(&'a DmabufBuffer),
 }
 
 impl FrameBuffer<'_> {
-    pub(crate) fn attach_to(&self, surface: &WlSurface) {
+    pub(crate) fn attach_to(&self, surface: &WlSurface) -> Result<(), ActivateSlotError> {
         match self {
-            Self::Shm(buf) => {
-                if let Err(e) = buf.attach_to(surface) {
-                    tracing::error!(target: "Main", "attach shm buffer: {e}");
-                }
+            Self::Shm(buf) => buf.attach_to(surface),
+            Self::Dmabuf(buf) => {
+                buf.attach_to(surface);
+                Ok(())
             }
-            Self::Dmabuf(buf) => buf.attach_to(surface),
         }
-    }
-}
-
-pub(crate) enum AttachedBuffer {
-    Shm(SlotBuffer),
-    Dmabuf(DmabufBuffer),
-}
-
-impl AttachedBuffer {
-    pub(crate) fn borrow(&self) -> FrameBuffer<'_> {
-        match self {
-            Self::Shm(buf) => FrameBuffer::Shm(buf),
-            Self::Dmabuf(buf) => FrameBuffer::Dmabuf(buf),
-        }
-    }
-
-    pub(crate) fn attach_to(&self, surface: &WlSurface) {
-        self.borrow().attach_to(surface);
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct CompositorGlobal(WlCompositor);
+pub struct CompositorGlobal(WlCompositor);
 
 impl ProvidesBoundGlobal<WlCompositor, 6> for CompositorGlobal {
     fn bound_global(&self) -> Result<WlCompositor, GlobalError> {
@@ -199,10 +180,10 @@ impl ProvidesBoundGlobal<WlCompositor, 6> for CompositorGlobal {
 }
 
 #[derive(Clone)]
-pub(crate) struct ShmGlobal(WlShm);
+pub struct ShmGlobal(WlShm);
 
 impl ShmGlobal {
-    pub(crate) fn new(shm: WlShm) -> Self {
+    pub(crate) const fn new(shm: WlShm) -> Self {
         Self(shm)
     }
 }
@@ -215,53 +196,62 @@ impl ProvidesBoundGlobal<WlShm, 1> for ShmGlobal {
 
 const POOL_INITIAL_BYTES: usize = 4 * 1024 * 1024;
 
-pub(crate) fn new_slot_pool(shm: &ShmGlobal, what: &str) -> Option<SlotPool> {
-    match SlotPool::new(POOL_INITIAL_BYTES, shm) {
-        Ok(pool) => Some(pool),
-        Err(e) => {
-            tracing::error!(target: "Main", "{what}: shm pool: {e}");
-            None
-        }
-    }
+pub fn new_slot_pool(shm: &ShmGlobal) -> Result<SlotPool, CreatePoolError> {
+    SlotPool::new(POOL_INITIAL_BYTES, shm)
 }
 
-pub(crate) fn draw_argb8888(
+#[derive(Debug, thiserror::Error)]
+pub enum DrawError {
+    #[error("no ARGB8888 buffer can be {w}x{h}")]
+    Extent { w: i32, h: i32 },
+    #[error("shm buffer: {0}")]
+    Buffer(#[from] CreateBufferError),
+    #[error("{have} bytes of pixels for a buffer of {need}")]
+    ShortPixels { have: usize, need: usize },
+    #[error("the {w}x{h} damage at {x},{y} lies outside its frame")]
+    Damage { x: i32, y: i32, w: i32, h: i32 },
+}
+
+pub fn draw_argb8888(
     pool: &mut SlotPool,
     w: i32,
     h: i32,
-    fill: impl FnOnce(&mut [u8]) -> bool,
-) -> Option<SlotBuffer> {
-    let stride = w.checked_mul(4)?;
+    fill: impl FnOnce(&mut [u8]) -> Result<(), DrawError>,
+) -> Result<SlotBuffer, DrawError> {
+    let extent = || DrawError::Extent { w, h };
+    let stride = w.checked_mul(4).ok_or_else(extent)?;
     if stride <= 0 || h <= 0 {
-        return None;
+        return Err(extent());
     }
     // The pool rounds slots up to a 64-byte boundary, so the canvas it hands
     // back can be longer than the buffer's pixel data. Trim it to what the
     // compositor will actually read.
-    let len = (h as usize).checked_mul(stride as usize)?;
-    let (buffer, canvas) = pool.create_buffer(w, h, stride, Format::Argb8888).ok()?;
-    if !fill(canvas.get_mut(..len)?) {
-        return None;
-    }
-    Some(buffer)
+    let len = (h as usize)
+        .checked_mul(stride as usize)
+        .ok_or_else(extent)?;
+    let (buffer, canvas) = pool.create_buffer(w, h, stride, Format::Argb8888)?;
+    fill(canvas.get_mut(..len).ok_or_else(extent)?)?;
+    Ok(buffer)
 }
 
-pub(crate) fn draw_from_pixels(
+pub fn draw_from_pixels(
     pool: &mut SlotPool,
     pixels: &[u8],
     w: i32,
     h: i32,
-) -> Option<SlotBuffer> {
+) -> Result<SlotBuffer, DrawError> {
     draw_argb8888(pool, w, h, |dst| {
-        if pixels.len() < dst.len() {
-            return false;
-        }
-        dst.copy_from_slice(&pixels[..dst.len()]);
-        true
+        let need = dst.len();
+        let drawn = pixels.get(..need).ok_or(DrawError::ShortPixels {
+            have: pixels.len(),
+            need,
+        })?;
+        dst.copy_from_slice(drawn);
+        Ok(())
     })
 }
 
-pub(crate) struct PlatformSurface {
+pub struct PlatformSurface {
     pub surface: Option<SurfaceRef>,
     pub subsurface: Option<Subsurface>,
     /// The process's single statement of whether this surface is on screen; the
@@ -271,21 +261,18 @@ pub(crate) struct PlatformSurface {
     /// Set by `Platform::surface_window_target`. The actor attaches no buffer
     /// and drops every present for a surface with this set.
     pub external: bool,
-    pub placement: jfn_platform_abi::SurfacePlacement,
+    pub overlay: jfn_platform_abi::Overlay,
 }
 
 impl PlatformSurface {
-    pub(crate) fn new(
-        visibility: Visibility,
-        placement: jfn_platform_abi::SurfacePlacement,
-    ) -> PlatformSurface {
-        PlatformSurface {
+    pub(crate) const fn new(visibility: Visibility, overlay: jfn_platform_abi::Overlay) -> Self {
+        Self {
             surface: None,
             subsurface: None,
             visibility,
             layer_actor: None,
             external: false,
-            placement,
+            overlay,
         }
     }
 }
@@ -294,7 +281,7 @@ impl PlatformSurface {
 // Wl-side state (one global, mutex-guarded)
 // =====================================================================
 
-pub(crate) struct WlState {
+pub struct WlState {
     pub conn: Connection,
     pub qh: QueueHandle<DispatchState>,
     /// Dedicated event queue — kept alive so all our proxies route here
@@ -331,21 +318,29 @@ pub(crate) struct WlState {
 // that wraps the WlState itself.
 unsafe impl Send for WlState {}
 
-pub(crate) struct DispatchState {
+pub struct DispatchState {
     buffers: &'static DmabufRegistry,
     callbacks: &'static Callbacks,
+    unarmed: Option<ObjectId>,
 }
 
 impl DispatchState {
-    pub(crate) fn new(buffers: &'static DmabufRegistry, callbacks: &'static Callbacks) -> Self {
-        Self { buffers, callbacks }
+    pub(crate) const fn new(
+        buffers: &'static DmabufRegistry,
+        callbacks: &'static Callbacks,
+    ) -> Self {
+        Self {
+            buffers,
+            callbacks,
+            unarmed: None,
+        }
     }
 }
 
 /// The `wl_callback`s the app waits on: the `wl_surface.frame` of a commit
 /// that carries a buffer, the `wl_display.sync` of one that empties the
 /// surface.
-pub(crate) struct Callbacks {
+pub struct Callbacks {
     /// Each armed callback with the sender that resolves its one waiter.
     /// Dropping a sender resolves the waiter just as sending does.
     armed: Mutex<Vec<(ObjectId, oneshot::Sender<()>)>>,
@@ -353,47 +348,35 @@ pub(crate) struct Callbacks {
 }
 
 impl Callbacks {
-    pub(crate) fn new() -> Callbacks {
-        Callbacks {
+    pub(crate) const fn new() -> Self {
+        Self {
             armed: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         }
     }
 
-    /// Arms `callback` and hands back the token its `done` event resolves.
-    pub(crate) fn arm(&'static self, callback: &WlCallback) -> Acked {
+    pub(crate) fn arm(&'static self, request: impl FnOnce() -> WlCallback) -> Acked {
         let (resolve, resolved) = oneshot::channel();
+        let mut armed = self.armed.lock();
         if self.closed.load(Ordering::Acquire) {
-            let _ = resolve.send(());
             return Acked { resolved };
         }
-        self.armed.lock().push((callback.id(), resolve));
-        Acked { resolved }
-    }
-
-    pub(crate) fn note_done(&self, callback: &WlCallback) {
-        let id = callback.id();
-        let mut armed = self.armed.lock();
-        let Some(pos) = armed.iter().position(|(armed_id, _)| *armed_id == id) else {
-            return;
-        };
-        let (_, resolve) = armed.swap_remove(pos);
+        armed.push((request().id(), resolve));
         drop(armed);
-        let _ = resolve.send(());
+        Acked { resolved }
     }
 
     /// Releases every waiter, so no acknowledgement outlives the connection.
     pub(crate) fn close(&self) {
+        let mut armed = self.armed.lock();
         self.closed.store(true, Ordering::Release);
-        let armed = std::mem::take(&mut *self.armed.lock());
-        for (_, resolve) in armed {
-            let _ = resolve.send(());
-        }
+        armed.clear();
+        drop(armed);
     }
 }
 
 /// One compositor acknowledgement in flight.
-pub(crate) struct Acked {
+pub struct Acked {
     resolved: oneshot::Receiver<()>,
 }
 
@@ -416,7 +399,18 @@ impl Dispatch<WlCallback, ()> for DispatchState {
         _qh: &QueueHandle<Self>,
     ) {
         if let wayland_client::protocol::wl_callback::Event::Done { .. } = event {
-            state.callbacks.note_done(callback);
+            let id = callback.id();
+            let mut armed = state.callbacks.armed.lock();
+            let Some(pos) = armed.iter().position(|(armed_id, _)| *armed_id == id) else {
+                drop(armed);
+                if !state.callbacks.closed.load(Ordering::Acquire) {
+                    state.unarmed = Some(id);
+                }
+                return;
+            };
+            let (_, resolve) = armed.swap_remove(pos);
+            drop(armed);
+            let _ = resolve.send(());
         }
     }
 }
@@ -482,14 +476,17 @@ struct ManagedBuffer {
     doomed: Option<WlBuffer>,
 }
 
-pub(crate) struct DmabufRegistry {
+pub struct DmabufRegistry {
     managed: Mutex<Vec<ManagedBuffer>>,
+    /// Ended by a buffer dropped without being managed here.
+    shutdown: Shutdown,
 }
 
 impl DmabufRegistry {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new(shutdown: Shutdown) -> Self {
         Self {
             managed: Mutex::new(Vec::new()),
+            shutdown,
         }
     }
 
@@ -530,19 +527,12 @@ impl DmabufRegistry {
                 buf.destroy();
             }
             Some(pos) => mgd[pos].doomed = Some(buf),
-            None => {
-                debug_assert!(
-                    false,
-                    "retire: untracked buffer — a release may have been missed"
-                );
-                tracing::error!("retire: untracked buffer — a release may have been missed");
-                mgd.push(ManagedBuffer {
-                    id,
-                    released: false,
-                    doomed: Some(buf),
-                });
-            }
+            None => self.shutdown.fail(PlatformError::new(
+                "dmabuf buffer",
+                "an untracked buffer was dropped; its release may have been missed",
+            )),
         }
+        drop(mgd);
     }
 
     pub(crate) fn note_release(&self, buffer: &WlBuffer) {
@@ -560,7 +550,7 @@ impl DmabufRegistry {
     }
 }
 
-pub(crate) fn damage_all(surface: &WlSurface) {
+pub fn damage_all(surface: &WlSurface) {
     surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
 }
 
@@ -569,11 +559,11 @@ impl Dispatch<WlBuffer, ()> for DispatchState {
         state: &mut Self,
         buffer: &WlBuffer,
         event: <WlBuffer as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wayland_client::protocol::wl_buffer::Event::Release = event {
+        if matches!(event, wayland_client::protocol::wl_buffer::Event::Release) {
             state.buffers.note_release(buffer);
         }
     }
@@ -581,14 +571,23 @@ impl Dispatch<WlBuffer, ()> for DispatchState {
 
 /// Dispatch the CEF connection's pending events (notably `wl_buffer.release`).
 /// Called from the root-window read loop, the only reader of the shared display.
-pub(crate) fn pump_events(rt: &'static crate::runtime::WlRuntime) {
-    if let Some(state) = rt.try_core() {
-        let mut st = state.lock();
-        let st = &mut *st;
-        let _ = st
-            .queue
-            .dispatch_pending(&mut DispatchState::new(rt.buffers(), rt.callbacks()));
-    }
+pub fn pump_events(rt: &'static crate::runtime::WlRuntime) -> Result<(), OverlayEventError> {
+    let Some(state) = rt.try_core() else {
+        return Ok(());
+    };
+    let mut dispatched = DispatchState::new(rt.buffers(), rt.callbacks());
+    state.lock().queue.dispatch_pending(&mut dispatched)?;
+    dispatched
+        .unarmed
+        .map_or(Ok(()), |id| Err(OverlayEventError::Unarmed(id)))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OverlayEventError {
+    #[error("overlay event dispatch: {0}")]
+    Dispatch(#[from] DispatchError),
+    #[error("the callback {0} fired with no waiter armed")]
+    Unarmed(ObjectId),
 }
 
 // =====================================================================
@@ -597,7 +596,7 @@ pub(crate) fn pump_events(rt: &'static crate::runtime::WlRuntime) {
 // =====================================================================
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InitError {
+pub enum InitError {
     #[error("null display")]
     NullDisplay,
     #[error("registry init: {0}")]
@@ -608,14 +607,27 @@ pub(crate) enum InitError {
         #[source]
         source: BindError,
     },
+    #[error("overlay root surface: {0}")]
+    Root(#[from] InvalidId),
 }
 
-pub(crate) fn bind_error(interface: &'static str) -> impl FnOnce(BindError) -> InitError {
+pub fn bind_error(interface: &'static str) -> impl FnOnce(BindError) -> InitError {
     move |source| InitError::Bind { interface, source }
 }
 
+pub fn advertised<I>(
+    bound: Result<I, BindError>,
+    interface: &'static str,
+) -> Result<Option<I>, InitError> {
+    match bound {
+        Ok(global) => Ok(Some(global)),
+        Err(BindError::NotPresent) => Ok(None),
+        Err(source) => Err(InitError::Bind { interface, source }),
+    }
+}
+
 /// SAFETY: `display_ptr` must be a live `*mut wl_display` owned by mpv.
-pub(crate) unsafe fn init(
+pub unsafe fn init(
     rt: &'static crate::runtime::WlRuntime,
     display_ptr: *mut c_void,
 ) -> Result<WlState, InitError> {
@@ -635,7 +647,8 @@ pub(crate) unsafe fn init(
         .bind(&qh, 1..=1, ())
         .map_err(bind_error("wl_subcompositor"))?;
     let shm = ShmGlobal::new(globals.bind(&qh, 1..=1, ()).map_err(bind_error("wl_shm"))?);
-    let dmabuf: Option<ZwpLinuxDmabufV1> = globals.bind(&qh, 1..=4, ()).ok();
+    let dmabuf: Option<ZwpLinuxDmabufV1> =
+        advertised(globals.bind(&qh, 1..=4, ()), "zwp_linux_dmabuf_v1")?;
     let viewporter: WpViewporter = globals
         .bind(&qh, 1..=1, ())
         .map_err(bind_error("wp_viewporter"))?;
@@ -657,7 +670,7 @@ pub(crate) unsafe fn init(
         scene: crate::scene::Scene::default(),
     };
 
-    ensure_root_locked(rt, &mut state);
+    ensure_root_locked(rt, &mut state)?;
 
     Ok(state)
 }
@@ -665,31 +678,16 @@ pub(crate) unsafe fn init(
 fn surface_from_handle(
     conn: &Connection,
     handle: crate::root_window::RootSurfaceHandle,
-    what: &str,
-) -> Option<RootParent> {
+) -> Result<RootParent, InvalidId> {
     let raw = handle.as_ptr();
     // SAFETY: the handle carries a live `wl_proxy*` for the root `wl_surface` on
     // the same `wl_display` backing `conn` (minted by root_window from the real
     // root surface, which outlives the process).
-    let id = match unsafe {
-        wayland_client::backend::ObjectId::from_ptr(WlSurface::interface(), raw.cast())
-    } {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::error!(target: "Main", "{what}: ObjectId::from_ptr: {e}");
-            return None;
-        }
-    };
-    match WlSurface::from_id(conn, id) {
-        Ok(s) => Some(RootParent(s)),
-        Err(e) => {
-            tracing::error!(target: "Main", "{what}: WlSurface::from_id: {e}");
-            None
-        }
-    }
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), raw.cast()) }?;
+    WlSurface::from_id(conn, id).map(RootParent)
 }
 
-fn parent_layer_locked(st: &mut WlState, ptr: *mut PlatformSurface) {
+pub fn parent_layer_locked(st: &WlState, ptr: *mut PlatformSurface) {
     if ptr.is_null() {
         return;
     }
@@ -714,27 +712,24 @@ fn parent_layer_locked(st: &mut WlState, ptr: *mut PlatformSurface) {
     s.subsurface = Some(sub);
 }
 
-pub(crate) fn ensure_root_locked(rt: &'static crate::runtime::WlRuntime, st: &mut WlState) {
+pub fn ensure_root_locked(
+    rt: &'static crate::runtime::WlRuntime,
+    st: &mut WlState,
+) -> Result<(), InvalidId> {
     if st.root_surface.is_some() {
-        return;
+        return Ok(());
     }
     let Some(handle) = rt.root().root_surface_handle() else {
-        return;
+        return Ok(());
     };
-    let Some(root) = surface_from_handle(&st.conn, handle, "overlay root") else {
-        return;
-    };
-    st.root_surface = Some(root);
+    st.root_surface = Some(surface_from_handle(&st.conn, handle)?);
 
     let pending: Vec<*mut PlatformSurface> = st.stack.clone();
     for ptr in pending {
         parent_layer_locked(st, ptr);
     }
     tracing::info!(target: "Main", "CEF layers parented under app root");
-}
-
-pub(crate) fn parent_layer(st: &mut WlState, ptr: *mut PlatformSurface) {
-    parent_layer_locked(st, ptr);
+    Ok(())
 }
 
 // =====================================================================
@@ -742,14 +737,8 @@ pub(crate) fn parent_layer(st: &mut WlState, ptr: *mut PlatformSurface) {
 // =====================================================================
 
 impl WlState {
-    pub(crate) fn flush(&self) {
-        let _ = self.conn.flush();
-    }
-
-    pub(crate) fn empty_region(&self) -> Option<Region> {
+    pub(crate) fn empty_region(&self) -> Result<Region, GlobalError> {
         Region::new(&CompositorGlobal(self.compositor.clone()))
-            .inspect_err(|e| tracing::error!(target: "Main", "empty input region: {e}"))
-            .ok()
     }
 }
 
@@ -760,21 +749,12 @@ impl WlState {
     }
 }
 
-// Does an incoming frame's visible size match the authoritative physical window
-// size (within tolerance)? Reads the single source, not a per-layer copy.
-pub(crate) fn size_in_tolerance(rt: &crate::runtime::WlRuntime, vw: i32, vh: i32) -> bool {
-    let Some(ext) = rt.window().window_extent() else {
-        return true;
-    };
-    let (pw, ph) = (ext.physical().w(), ext.physical().h());
-    (vw - pw).abs() <= TRANSITION_TOLERANCE_TEXELS && (vh - ph).abs() <= TRANSITION_TOLERANCE_TEXELS
-}
-
 // =====================================================================
 // Dmabuf buffer creation
 // =====================================================================
 
-pub(crate) struct DmabufPlane<'a> {
+#[derive(Clone, Copy)]
+pub struct DmabufPlane<'a> {
     pub(crate) fd: BorrowedFd<'a>,
     pub(crate) stride: u32,
     pub(crate) modifier: u64,
@@ -782,13 +762,13 @@ pub(crate) struct DmabufPlane<'a> {
     pub(crate) h: i32,
 }
 
-/// Create a dmabuf-backed wl_buffer from a single-plane fd.
-pub(crate) fn create_dmabuf_buffer(
+/// Create a dmabuf-backed `wl_buffer` from a single-plane fd.
+pub fn create_dmabuf_buffer(
     reg: &'static DmabufRegistry,
     dmabuf: &ZwpLinuxDmabufV1,
     qh: &QueueHandle<DispatchState>,
     plane: DmabufPlane<'_>,
-) -> Option<DmabufBuffer> {
+) -> DmabufBuffer {
     let params: ZwpLinuxBufferParamsV1 = dmabuf.create_params(qh, ());
     params.add(
         plane.fd,
@@ -807,5 +787,5 @@ pub(crate) fn create_dmabuf_buffer(
         (),
     );
     params.destroy();
-    Some(reg.adopt(buf))
+    reg.adopt(buf)
 }

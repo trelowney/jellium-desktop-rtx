@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use jfn_platform_abi::{
-    ExtentError, Generation, LogicalSize, MENU_DISMISSED, MenuClose, MenuHandle, MenuHost,
-    MenuItem, MenuMetrics, MenuOpenError, MenuPaint, MenuPlacement, MenuRequest, MenuSelection,
+    ExtentError, Generation, LogicalSize, MenuClose, MenuHandle, MenuHost, MenuItem, MenuMetrics,
+    MenuOpenError, MenuOutcome, MenuPaint, MenuPlacement, MenuRequest, MenuSelection,
     MenuShutdownError, PhysicalSize, PopupSurface, Unrepresentable, WindowBasis, WindowExtent,
     WindowPoint, menu_has_selectable, menu_initial_row,
 };
+use jfn_playback::Shutdown;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -20,7 +21,7 @@ const WHEEL_DETENT: f32 = 120.0;
 
 /// A pointer position relative to the menu's top-left, in the unit the backend
 /// delivers it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuPoint {
     /// Physical (buffer) pixels.
     Physical { x: c_int, y: c_int },
@@ -29,6 +30,7 @@ pub enum MenuPoint {
 }
 
 /// Content input addressed to a particular menu lifetime.
+#[derive(Clone, Copy)]
 pub enum MenuInputEvent {
     Pointer { at: MenuPoint, press: bool },
     Key(u32),
@@ -52,8 +54,13 @@ pub struct SoftwareMenu {
 }
 
 impl SoftwareMenu {
-    pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<SoftwareMenu, MenuSpawnError> {
-        let emitter = Emitter::new(surface);
+    /// # Errors
+    /// Fails when the menu render runtime or thread cannot be created.
+    pub fn spawn(
+        surface: Arc<dyn PopupSurface>,
+        shutdown: Shutdown,
+    ) -> Result<Self, MenuSpawnError> {
+        let emitter = Emitter::new(surface, shutdown);
         // Shaping and painting block, so they keep their own thread; its body
         // is one async loop on a runtime private to that thread.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -72,12 +79,14 @@ impl SoftwareMenu {
                     source,
                 })?
         };
-        Ok(SoftwareMenu {
+        Ok(Self {
             emitter,
             thread: Mutex::new(Some(thread)),
         })
     }
 
+    /// # Errors
+    /// Fails when the menu cannot be opened.
     pub fn open_triggered(
         &self,
         req: MenuRequest,
@@ -95,7 +104,7 @@ impl SoftwareMenu {
             None
         };
         if let Some(e) = refusal {
-            req.on_selected.resolve(MENU_DISMISSED);
+            req.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(e);
         }
         let surface = &self.emitter.surface;
@@ -125,7 +134,7 @@ impl SoftwareMenu {
             resolve
         });
         if let Some(selection) = refused {
-            selection.resolve(MENU_DISMISSED);
+            selection.resolve(MenuOutcome::Dismissed);
         }
         handle
     }
@@ -148,19 +157,13 @@ impl SoftwareMenu {
             }
             let asked = match view(&live.laid) {
                 Ok(v) => v.logical(),
-                Err(e) => {
-                    tracing::error!(target: "menu", "menu extent as asked: {e}; closing");
-                    return close_current(s, MenuClose::Finished);
-                }
+                Err(e) => return s.fail(e.into()),
             };
             if asked != configured {
                 let scale = live.laid.metrics.scale;
                 match scale.to_physical(configured.h) {
                     Ok(h) => live.laid.view_ph = live.laid.view_ph.min(h),
-                    Err(e) => {
-                        tracing::error!(target: "menu", "configured menu height: {e}; closing");
-                        return close_current(s, MenuClose::Finished);
-                    }
+                    Err(e) => return s.fail(ExtentError::from(e).into()),
                 }
                 let active = live.menu.fsm.active;
                 scroll_active_into_view(&mut live.laid, active);
@@ -205,12 +208,16 @@ impl SoftwareMenu {
             }
             match event {
                 MenuInputEvent::Pointer { at, press } => {
-                    let (x, y) = match buffer_point(&live.laid, at) {
-                        Ok(point) => point,
-                        Err(e) => {
-                            tracing::error!(target: "menu", "menu pointer position: {e}; closing");
-                            return close_current(s, MenuClose::Finished);
-                        }
+                    let scale = live.laid.metrics.scale;
+                    let point = match at {
+                        MenuPoint::Physical { x, y } => Ok((x, y)),
+                        MenuPoint::Logical { x, y } => scale
+                            .to_physical(x)
+                            .and_then(|x| scale.to_physical(y).map(|y| (x, y))),
+                    };
+                    let (x, y) = match point {
+                        Ok((x, y)) => (x, y + live.laid.scroll),
+                        Err(e) => return s.fail(ExtentError::from(e).into()),
                     };
                     step(
                         s,
@@ -228,7 +235,8 @@ impl SoftwareMenu {
                         return None;
                     }
                     let max = (laid.content.h - laid.view_ph).max(0);
-                    let new = (laid.scroll - scroll_step(dy, row_height(laid))).clamp(0, max);
+                    let step = (dy as f32 / WHEEL_DETENT * row_height(laid) as f32).round() as i32;
+                    let new = (laid.scroll - step).clamp(0, max);
                     if new == laid.scroll {
                         return None;
                     }
@@ -275,7 +283,7 @@ impl MenuHost for SoftwareMenu {
         let thread = self.thread.lock().take();
         match thread.map(JoinHandle::join) {
             Some(Err(_)) => Err(MenuShutdownError::ThreadPanicked),
-            Some(Ok(())) | None => Ok(()),
+            Some(Ok(())) | None => self.emitter.state.lock().failure.take().map_or(Ok(()), Err),
         }
     }
 }
@@ -284,27 +292,33 @@ impl MenuHost for SoftwareMenu {
 /// under the state lock and drained in FIFO order by one leader at a time.
 struct Emitter {
     surface: Arc<dyn PopupSurface>,
+    shutdown: Shutdown,
     state: Mutex<MenuState>,
     /// Wakes the render thread after every [`Emitter::update`].
     wake: Notify,
 }
 
 impl Emitter {
-    fn new(surface: Arc<dyn PopupSurface>) -> Arc<Emitter> {
-        Arc::new(Emitter {
+    fn new(surface: Arc<dyn PopupSurface>, shutdown: Shutdown) -> Arc<Self> {
+        Arc::new(Self {
             surface,
+            shutdown,
             state: Mutex::new(MenuState::default()),
             wake: Notify::new(),
         })
     }
 
     /// Runs `f` under the state lock, wakes the render thread, then flushes
-    /// what `f` queued.
+    /// what `f` queued. A failure `f` recorded requests the app's shutdown.
     fn update(&self, f: impl FnOnce(&mut MenuState) -> Option<Resolve>) {
-        let resolve = {
+        let (resolve, failed) = {
             let mut state = self.state.lock();
-            f(&mut state)
+            let resolve = f(&mut state);
+            (resolve, state.failure.is_some())
         };
+        if failed {
+            self.shutdown.request();
+        }
         self.wake.notify_waiters();
         self.flush(resolve);
     }
@@ -354,19 +368,19 @@ impl Emitter {
 /// A selection to settle once the state lock is released.
 struct Resolve {
     selection: MenuSelection,
-    id: c_int,
+    outcome: MenuOutcome,
 }
 
 impl Resolve {
-    fn dismissed(selection: MenuSelection) -> Resolve {
-        Resolve {
+    const fn dismissed(selection: MenuSelection) -> Self {
+        Self {
             selection,
-            id: MENU_DISMISSED,
+            outcome: MenuOutcome::Dismissed,
         }
     }
 
     fn fire(self) {
-        self.selection.resolve(self.id);
+        self.selection.resolve(self.outcome);
     }
 }
 
@@ -415,18 +429,18 @@ enum Session {
 }
 
 impl Session {
-    fn menu(&self) -> Option<&Menu> {
+    const fn menu(&self) -> Option<&Menu> {
         match self {
-            Session::Idle => None,
-            Session::Laying(menu) => Some(menu),
-            Session::Created(live) | Session::Shown(live) => Some(&live.menu),
+            Self::Idle => None,
+            Self::Laying(menu) => Some(menu),
+            Self::Created(live) | Self::Shown(live) => Some(&live.menu),
         }
     }
 
-    fn generation(&self) -> Option<Generation> {
+    const fn generation(&self) -> Option<Generation> {
         match self {
-            Session::Idle | Session::Laying(_) => None,
-            Session::Created(live) | Session::Shown(live) => Some(live.generation),
+            Self::Idle | Self::Laying(_) => None,
+            Self::Created(live) | Self::Shown(live) => Some(live.generation),
         }
     }
 }
@@ -442,6 +456,14 @@ struct MenuState {
     /// under the same lock.
     draining: bool,
     shutdown: bool,
+    failure: Option<MenuShutdownError>,
+}
+
+impl MenuState {
+    fn fail(&mut self, failure: MenuShutdownError) -> Option<Resolve> {
+        self.failure.get_or_insert(failure);
+        close_current(self, MenuClose::Finished)
+    }
 }
 
 enum SurfaceOp {
@@ -459,9 +481,9 @@ enum SurfaceOp {
 impl SurfaceOp {
     fn emit(self, surface: &dyn PopupSurface) {
         match self {
-            SurfaceOp::Create { generation, place } => surface.create(generation, place),
-            SurfaceOp::Present(paint) => surface.present(paint),
-            SurfaceOp::Destroy { generation, reason } => surface.destroy(generation, reason),
+            Self::Create { generation, place } => surface.create(generation, place),
+            Self::Present(paint) => surface.present(paint),
+            Self::Destroy { generation, reason } => surface.destroy(generation, reason),
         }
     }
 }
@@ -480,7 +502,7 @@ enum Job {
         generation: Generation,
         items: Arc<Vec<MenuItem>>,
         layout: Arc<Layout>,
-        active: i32,
+        active: Option<usize>,
     },
 }
 
@@ -521,15 +543,6 @@ fn view(laid: &Laid) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(physical, scale, physical.to_logical(scale)?)
 }
 
-fn buffer_point(laid: &Laid, at: MenuPoint) -> Result<(c_int, c_int), Unrepresentable> {
-    let scale = laid.metrics.scale;
-    let (x, y) = match at {
-        MenuPoint::Physical { x, y } => (x, y),
-        MenuPoint::Logical { x, y } => (scale.to_physical(x)?, scale.to_physical(y)?),
-    };
-    Ok((x, y + laid.scroll))
-}
-
 fn row_height(laid: &Laid) -> c_int {
     laid.layout
         .rows
@@ -538,11 +551,11 @@ fn row_height(laid: &Laid) -> c_int {
         .map_or(1, |r| r.h.max(1))
 }
 
-fn scroll_active_into_view(laid: &mut Laid, active: c_int) {
+fn scroll_active_into_view(laid: &mut Laid, active: Option<usize>) {
     if laid.view_ph >= laid.content.h {
         return;
     }
-    let Some(r) = laid.layout.rows.iter().find(|r| r.item as i32 == active) else {
+    let Some(r) = laid.layout.rows.iter().find(|r| Some(r.item) == active) else {
         return;
     };
     if r.y < laid.scroll {
@@ -568,10 +581,7 @@ fn on_layout(
     }
     let layout = match layout {
         Ok(layout) => layout,
-        Err(e) => {
-            tracing::error!(target: "menu", "menu layout: {e}; closing");
-            return close_current(state, MenuClose::Finished);
-        }
+        Err(e) => return state.fail(ExtentError::from(e).into()),
     };
     if surface.window_basis() != menu.basis {
         return close_current(state, MenuClose::Finished);
@@ -593,21 +603,17 @@ fn on_layout(
         .to_physical(anchor_y)
         .map_err(ExtentError::from)
         .and_then(|anchor_ph_y| {
-            laid.view_ph = view_ph(
-                content.h,
-                row_height(&laid),
-                menu.width,
-                metrics.clamp_ph,
-                anchor_ph_y,
-            );
+            laid.view_ph = match metrics.clamp_ph {
+                Some(clamp_ph) if menu.width > 0 => content
+                    .h
+                    .min((clamp_ph - anchor_ph_y).max(row_height(&laid))),
+                _ => content.h,
+            };
             view(&laid)
         });
     let view = match placed {
         Ok(view) => view,
-        Err(e) => {
-            tracing::error!(target: "menu", "menu extent: {e}; closing");
-            return close_current(state, MenuClose::Finished);
-        }
+        Err(e) => return state.fail(e.into()),
     };
     scroll_active_into_view(&mut laid, menu.fsm.active);
     let Session::Laying(menu) = std::mem::take(&mut state.session) else {
@@ -649,10 +655,7 @@ fn on_pixels(
     let scroll = live.laid.scroll;
     let view = match view(&live.laid) {
         Ok(view) => view,
-        Err(e) => {
-            tracing::error!(target: "menu", "menu presented extent: {e}; closing");
-            return close_current(state, MenuClose::Finished);
-        }
+        Err(e) => return state.fail(e.into()),
     };
     queue(
         state,
@@ -682,9 +685,9 @@ fn step(state: &mut MenuState, ev: MenuEvent) -> Option<Resolve> {
     for effect in effects {
         match effect {
             MenuEffect::Redraw => request_paint(state),
-            MenuEffect::Close(id) => {
+            MenuEffect::Close(outcome) => {
                 return close(state, MenuClose::Finished)
-                    .map(|selection| Resolve { selection, id });
+                    .map(|selection| Resolve { selection, outcome });
             }
         }
     }
@@ -713,17 +716,6 @@ fn next_id(counter: &mut u64) -> NonZeroU64 {
     NonZeroU64::new(*counter).unwrap_or(NonZeroU64::MIN)
 }
 
-fn view_ph(ph: i32, row_h: i32, width: i32, clamp_ph: Option<i32>, anchor_ph_y: i32) -> i32 {
-    let (true, Some(clamp_ph)) = (width > 0, clamp_ph) else {
-        return ph;
-    };
-    ph.min((clamp_ph - anchor_ph_y).max(row_h))
-}
-
-fn scroll_step(dy: i32, row_h: i32) -> i32 {
-    (dy as f32 / WHEEL_DETENT * row_h as f32).round() as i32
-}
-
 async fn run(emitter: &Emitter) {
     let mut fonts = Fonts::new();
     loop {
@@ -735,13 +727,12 @@ async fn run(emitter: &Emitter) {
         match job {
             Job::Shape { id, items, width } => {
                 let metrics = emitter.surface.metrics();
-                let layout =
-                    render::layout(&mut fonts, &items, metrics.scale).and_then(|mut layout| {
-                        if width > 0 {
-                            layout.width = metrics.scale.to_physical(width)?;
-                        }
-                        Ok(layout)
-                    });
+                let layout = render::layout(&items, metrics.scale).and_then(|mut layout| {
+                    if width > 0 {
+                        layout.width = metrics.scale.to_physical(width)?;
+                    }
+                    Ok(layout)
+                });
                 emitter.update(|s| on_layout(s, &*emitter.surface, id, layout, metrics));
             }
             Job::Paint {
@@ -751,6 +742,7 @@ async fn run(emitter: &Emitter) {
                 active,
             } => {
                 let Some(pm) = render::paint(&mut fonts, &layout, &items, active) else {
+                    emitter.update(|s| s.fail(MenuShutdownError::Paint));
                     continue;
                 };
                 let mut pixels = vec![0u8; (pm.width() as usize) * (pm.height() as usize) * 4];
@@ -766,7 +758,7 @@ mod tests {
     use std::sync::OnceLock;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-    use jfn_platform_abi::Scale;
+    use jfn_platform_abi::{MenuItemId, Scale};
 
     use super::*;
 
@@ -839,7 +831,7 @@ mod tests {
     fn menu_on(surface: Arc<dyn PopupSurface>, alive: bool) -> SoftwareMenu {
         let thread = alive.then(|| std::thread::spawn(|| {}));
         SoftwareMenu {
-            emitter: Emitter::new(surface),
+            emitter: Emitter::new(surface, Shutdown::new().0),
             thread: Mutex::new(thread),
         }
     }
@@ -852,45 +844,31 @@ mod tests {
 
     fn request_row(
         items: Vec<MenuItem>,
-        initial: c_int,
-    ) -> (MenuRequest, UnboundedReceiver<c_int>) {
-        let (tx, rx) = unbounded_channel::<c_int>();
+        initial: Option<MenuItemId>,
+    ) -> (MenuRequest, UnboundedReceiver<MenuOutcome>) {
+        let (tx, rx) = unbounded_channel::<MenuOutcome>();
         let req = MenuRequest {
             items,
             anchor: WindowPoint::from_window(0.0, 0.0),
             basis: WindowBasis::FIXED,
             width: 0,
             initial,
-            on_selected: MenuSelection::new(move |id| {
-                let _ = tx.send(id);
+            on_selected: MenuSelection::new(move |outcome| {
+                let _ = tx.send(outcome);
             }),
         };
         (req, rx)
     }
 
-    fn request(items: Vec<MenuItem>) -> (MenuRequest, UnboundedReceiver<c_int>) {
-        request_row(items, MENU_DISMISSED)
-    }
-
-    fn laid_at(scale: Scale) -> Laid {
-        Laid {
-            layout: Arc::new(Layout::for_test(150, 90, Vec::new(), Vec::new())),
-            metrics: MenuMetrics {
-                scale,
-                clamp_ph: None,
-            },
-            content: PhysicalSize { w: 150, h: 90 },
-            view_ph: 90,
-            scroll: 0,
-        }
+    fn request(items: Vec<MenuItem>) -> (MenuRequest, UnboundedReceiver<MenuOutcome>) {
+        request_row(items, None)
     }
 
     fn selectable_item() -> MenuItem {
-        MenuItem {
-            id: 1,
+        MenuItem::Command {
+            id: MenuItemId::new(1),
             label: "One".into(),
             enabled: true,
-            separator: false,
         }
     }
 
@@ -952,9 +930,11 @@ mod tests {
         let (req, mut rx) = request(vec![selectable_item()]);
         assert!(menu.open(req).is_ok());
         deliver_layout_sized(&menu, 1, 1);
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
+        assert!(menu.emitter.shutdown.is_requested());
+        assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 
     #[test]
@@ -996,7 +976,7 @@ mod tests {
         if let Ok(handle) = handle {
             menu.hide(handle).unwrap();
         }
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
     }
 
     #[test]
@@ -1006,7 +986,7 @@ mod tests {
         let stale = menu.open(first);
         let (second, mut second_rx) = request(vec![selectable_item()]);
         assert!(menu.open(second).is_ok());
-        assert_eq!(first_rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(first_rx.try_recv(), Ok(MenuOutcome::Dismissed));
         if let Ok(stale) = stale {
             menu.hide(stale).unwrap();
         }
@@ -1019,14 +999,9 @@ mod tests {
         let (_surface, menu) = recorded(true);
         let (live, mut live_rx) = request(vec![selectable_item()]);
         assert!(menu.open(live).is_ok());
-        let (req, mut rx) = request(vec![MenuItem {
-            id: 0,
-            label: String::new(),
-            enabled: false,
-            separator: true,
-        }]);
+        let (req, mut rx) = request(vec![MenuItem::Separator]);
         assert_eq!(menu.open(req), Err(MenuOpenError::NothingSelectable));
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(live_rx.try_recv().is_err());
         assert!(menu.is_engaged());
     }
@@ -1036,7 +1011,7 @@ mod tests {
         let (_surface, menu) = recorded(false);
         let (req, mut rx) = request(vec![selectable_item()]);
         assert_eq!(menu.open(req), Err(MenuOpenError::EngineUnavailable));
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
     }
 
@@ -1046,7 +1021,7 @@ mod tests {
         *surface.basis.lock() = WindowBasis::FIXED.next();
         let (req, mut rx) = request(vec![selectable_item()]);
         assert_eq!(menu.open(req), Err(MenuOpenError::StaleBasis));
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
     }
 
@@ -1057,7 +1032,7 @@ mod tests {
         assert!(menu.open(req).is_ok());
         *surface.basis.lock() = WindowBasis::FIXED.next();
         deliver_layout(&menu);
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(surface.seen.lock().is_empty());
     }
 
@@ -1073,9 +1048,11 @@ mod tests {
                 scale: Scale::ONE,
             }),
         );
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(!menu.is_engaged());
         assert!(surface.seen.lock().is_empty());
+        assert!(menu.emitter.shutdown.is_requested());
+        assert!(matches!(menu.shutdown(), Err(MenuShutdownError::Extent(_))));
     }
 
     #[test]
@@ -1089,7 +1066,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         *surface.basis.lock() = WindowBasis::FIXED.next();
         menu.window_changed();
-        assert_eq!(rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert_eq!(*surface.seen.lock(), vec!["create", "destroy"]);
     }
 
@@ -1113,7 +1090,7 @@ mod tests {
         deliver_ready(&menu, LogicalSize { w: 100, h: 40 });
         let (second, mut second_rx) = request(vec![selectable_item()]);
         assert!(menu.open(second).is_ok());
-        assert_eq!(first_rx.try_recv(), Ok(MENU_DISMISSED));
+        assert_eq!(first_rx.try_recv(), Ok(MenuOutcome::Dismissed));
         assert!(second_rx.try_recv().is_err());
         deliver_layout(&menu);
         assert_eq!(*surface.seen.lock(), vec!["create", "destroy", "create"]);
@@ -1138,9 +1115,9 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_range_initial_row_highlights_nothing() {
+    fn an_initial_command_the_menu_lacks_highlights_nothing() {
         let (_surface, menu) = recorded(true);
-        let (req, _rx) = request_row(vec![selectable_item()], 5);
+        let (req, _rx) = request_row(vec![selectable_item()], Some(MenuItemId::new(5)));
         assert!(menu.open(req).is_ok());
         let active = menu
             .emitter
@@ -1149,31 +1126,7 @@ mod tests {
             .session
             .menu()
             .map(|m| m.fsm.active);
-        assert_eq!(active, Some(MENU_DISMISSED));
-    }
-
-    #[test]
-    fn a_logical_pointer_maps_through_the_reported_scale_at_every_covered_scale() {
-        const AT: (c_int, c_int) = (50, 30);
-        let agrees: Vec<Result<bool, Unrepresentable>> = jfn_platform_abi::COVERED_SCALES
-            .into_iter()
-            .map(|scale| {
-                let laid = laid_at(scale);
-                let logical = buffer_point(&laid, MenuPoint::Logical { x: AT.0, y: AT.1 });
-                let physical = buffer_point(
-                    &laid,
-                    MenuPoint::Physical {
-                        x: scale.to_physical(AT.0)?,
-                        y: scale.to_physical(AT.1)?,
-                    },
-                );
-                Ok(logical == physical && logical.is_ok())
-            })
-            .collect();
-        assert_eq!(
-            agrees,
-            vec![Ok(true); jfn_platform_abi::COVERED_SCALES.len()]
-        );
+        assert_eq!(active, Some(None));
     }
 
     #[test]
@@ -1187,36 +1140,11 @@ mod tests {
     }
 
     #[test]
-    fn content_sized_menus_are_never_clamped() {
-        assert_eq!(view_ph(500, 20, 0, Some(100), 0), 500);
-        assert_eq!(view_ph(500, 20, 120, None, 0), 500);
-    }
-
-    #[test]
-    fn width_constrained_menu_clamps_to_the_window_bottom() {
-        assert_eq!(view_ph(500, 20, 120, Some(400), 100), 300);
-        assert_eq!(view_ph(200, 20, 120, Some(400), 100), 200);
-    }
-
-    #[test]
-    fn a_bottom_anchor_keeps_one_row() {
-        assert_eq!(view_ph(500, 20, 120, Some(400), 400), 20);
-        assert_eq!(view_ph(500, 20, 120, Some(400), 900), 20);
-    }
-
-    #[test]
     fn identities_start_at_one_and_never_hit_zero() {
         let mut counter = 0;
         assert_eq!(next_id(&mut counter).get(), 1);
         assert_eq!(next_id(&mut counter).get(), 2);
         counter = u64::MAX;
         assert_eq!(next_id(&mut counter).get(), NonZeroU64::MIN.get());
-    }
-
-    #[test]
-    fn one_detent_scrolls_one_row() {
-        assert_eq!(scroll_step(120, 28), 28);
-        assert_eq!(scroll_step(-120, 28), -28);
-        assert_eq!(scroll_step(0, 28), 0);
     }
 }

@@ -1,6 +1,6 @@
 //! Wayland proxy between mpv and the compositor.
 //!
-//! mpv connects here instead of the real compositor (via WAYLAND_DISPLAY env).
+//! mpv connects here instead of the real compositor (via `WAYLAND_DISPLAY` env).
 //! Messages forward in both directions; selected requests are intercepted.
 //!
 //! We don't use `SimpleProxy` because it builds each per-client `State` using
@@ -13,20 +13,23 @@ mod app;
 mod mpv;
 mod socket;
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::IntoRawFd;
+use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 
 use error_reporter::Report;
+use jfn_platform_abi::PlatformError;
 use parking_lot::Mutex;
 use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot};
 use wl_proxy::client::ClientHandler;
+use wl_proxy::object::{ObjectCoreApi, ObjectError};
 use wl_proxy::protocols::fractional_scale_v1::wp_fractional_scale_manager_v1::{
     WpFractionalScaleManagerV1, WpFractionalScaleManagerV1Handler,
 };
@@ -39,6 +42,7 @@ use crate::runtime::WlRuntime;
 use crate::window_state::WindowSize;
 
 use self::app::{AppStartup, run_app_state};
+use self::mpv::MpvWorkerError;
 
 pub struct Proxy {
     display_name: CString,
@@ -47,7 +51,6 @@ pub struct Proxy {
     upstream_display_name: Option<String>,
     /// Holds the socket's name on the filesystem until `stop`.
     socket_dir: Mutex<Option<TempDir>>,
-    _app_thread: thread::JoinHandle<()>,
 }
 
 impl Proxy {
@@ -72,7 +75,7 @@ struct PublishedSize {
     generation: u32,
 }
 
-pub(crate) struct ProxyShared {
+pub struct ProxyShared {
     /// `None` until the host toplevel has been configured — there is no
     /// boot/default to fall back to, so mpv only ever mirrors real geometry.
     window: Mutex<Option<PublishedSize>>,
@@ -83,30 +86,26 @@ pub(crate) struct ProxyShared {
     /// of the host root's stack. Sticky, so a request raised before the splice
     /// is honored by the splice itself.
     pin_video_pending: AtomicBool,
-    app_client_fd: AtomicI32,
+    /// The app's connection to the proxy, until the app connects with it.
+    app_client_fd: Mutex<Option<OwnedFd>>,
     mpv_wake: Mutex<Option<Arc<Notify>>>,
     proxy: OnceLock<Proxy>,
 }
 
 impl ProxyShared {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             window: Mutex::new(None),
             mpv_video_surface_id: AtomicU32::new(0),
             pin_video_pending: AtomicBool::new(false),
-            app_client_fd: AtomicI32::new(-1),
+            app_client_fd: Mutex::new(None),
             mpv_wake: Mutex::new(None),
             proxy: OnceLock::new(),
         }
     }
 
-    /// Takes the published fd and leaves the slot empty; a second call is
-    /// `None`.
-    pub(crate) fn take_app_client_fd(&self) -> Option<std::os::fd::OwnedFd> {
-        let fd = self.app_client_fd.swap(-1, Ordering::AcqRel);
-        // SAFETY: the swap hands this fd to exactly one caller, and nothing
-        // else in the process holds it after publication.
-        (fd >= 0).then(|| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+    pub(crate) fn take_app_client_fd(&self) -> Option<OwnedFd> {
+        self.app_client_fd.lock().take()
     }
 
     /// Asks the proxy thread to place mpv's video subsurface directly above the
@@ -167,49 +166,120 @@ impl ProxyShared {
     }
 }
 
-/// Forwarding sends can't unwind a handler; a failure desyncs a single message
-/// but is unrecoverable in place, so surface it through our infra and continue.
-fn log_send(op: &str, res: Result<(), wl_proxy::object::ObjectError>) {
-    if let Err(e) = res {
-        tracing::warn!(target: "MpvProxy", "{op}: {}", Report::new(&e));
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    #[error("{message}: {report}")]
+    Send {
+        message: &'static str,
+        report: String,
+    },
+    #[error("the compositor lacks one of wl_compositor, wl_subcompositor and xdg_wm_base")]
+    MissingGlobals,
+    #[error("mpv's surface has no id on the app's connection")]
+    UnnumberedSurface,
+}
+
+#[derive(Clone, Default)]
+struct Relay(Rc<RefCell<Option<RelayError>>>);
+
+impl Relay {
+    fn sent(&self, message: &'static str, sent: Result<(), ObjectError>) {
+        if let Err(e) = sent {
+            self.fail(RelayError::Send {
+                message,
+                report: Report::new(e).to_string(),
+            });
+        }
     }
+
+    fn fail(&self, error: RelayError) {
+        self.0.borrow_mut().get_or_insert(error);
+    }
+
+    fn intact(&self) -> Result<(), RelayError> {
+        self.0.borrow_mut().take().map_or(Ok(()), Err)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProxyError {
+    #[error("S_app {step}: {report}")]
+    State { step: &'static str, report: String },
+    #[error("S_app event loop: {0}")]
+    EventLoop(#[source] io::Error),
+    #[error("S_app mpv bridge: {0}")]
+    Bridge(#[source] io::Error),
+    #[error("S_app startup state has no receiver")]
+    StartupUnreceived,
+    #[error(transparent)]
+    Relay(#[from] RelayError),
+    #[error(transparent)]
+    Mpv(#[from] MpvWorkerError),
+    #[error("{relay}; {mpv}")]
+    RelayAndMpv {
+        relay: Box<Self>,
+        mpv: MpvWorkerError,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyStartError {
     #[error("app thread spawn failed: {0}")]
     Spawn(io::Error),
-    #[error("{0}")]
-    Startup(String),
+    #[error(transparent)]
+    App(ProxyError),
     #[error("app thread exited before publishing startup state")]
     Exited,
+    #[error("WAYLAND_DISPLAY is not Unicode: {}", .0.display())]
+    DisplayName(std::ffi::OsString),
     #[error("proxy already started")]
     AlreadyStarted,
 }
 
+/// A proxy that fails once it has started ends the app through its shutdown.
 pub async fn start(rt: &'static WlRuntime) -> Result<Proxy, ProxyStartError> {
     // Capture upstream BEFORE the caller overrides WAYLAND_DISPLAY, so S_app
     // connects to the real compositor rather than our own socket.
-    let upstream = std::env::var("WAYLAND_DISPLAY").ok();
+    let upstream = match std::env::var("WAYLAND_DISPLAY") {
+        Ok(name) => Some(name),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(name)) => {
+            return Err(ProxyStartError::DisplayName(name));
+        }
+    };
     let upstream_for_thread = upstream.clone();
 
-    let (tx_app, rx_app) = oneshot::channel::<Result<AppStartup, String>>();
-    let app_thread = thread::Builder::new()
+    let (tx_app, rx_app) = oneshot::channel::<AppStartup>();
+    let (tx_ended, mut rx_ended) = oneshot::channel();
+    thread::Builder::new()
         .name("proxy-app".into())
-        .spawn(move || run_app_state(rt, tx_app, upstream_for_thread))
+        .spawn(move || {
+            let ended = run_app_state(rt, tx_app, upstream_for_thread);
+            // `start` no longer listens once the proxy has started.
+            if let Err(Err(error)) = tx_ended.send(ended) {
+                rt.playback()
+                    .shutdown()
+                    .fail(PlatformError::new("mpv proxy", error));
+            }
+        })
         .map_err(ProxyStartError::Spawn)?;
-    let startup = rx_app
-        .await
-        .map_err(|_| ProxyStartError::Exited)?
-        .map_err(ProxyStartError::Startup)?;
-    rt.proxy()
-        .app_client_fd
-        .store(startup.app_fd.into_raw_fd(), Ordering::Release);
+    let Ok(startup) = rx_app.await else {
+        return Err(match rx_ended.await {
+            Ok(Err(e)) => ProxyStartError::App(e),
+            Ok(Ok(())) | Err(_) => ProxyStartError::Exited,
+        });
+    };
+    rx_ended.close();
+    match rx_ended.try_recv() {
+        Ok(Err(e)) => return Err(ProxyStartError::App(e)),
+        Ok(Ok(())) => return Err(ProxyStartError::Exited),
+        Err(_) => {}
+    }
+    *rt.proxy().app_client_fd.lock() = Some(startup.app_fd);
     Ok(Proxy {
         display_name: startup.display_name,
         upstream_display_name: upstream,
         socket_dir: Mutex::new(Some(startup.socket_dir)),
-        _app_thread: app_thread,
     })
 }
 
@@ -218,28 +288,37 @@ impl ClientHandler for NoopClient {
     fn disconnected(self: Box<Self>) {}
 }
 
-struct FracScaleMgrH;
+struct FracScaleMgrH {
+    relay: Relay,
+}
 impl WpFractionalScaleManagerV1Handler for FracScaleMgrH {
     fn handle_get_fractional_scale(
         &mut self,
-        slf: &Rc<WpFractionalScaleManagerV1>,
+        receiver: &Rc<WpFractionalScaleManagerV1>,
         id: &Rc<WpFractionalScaleV1>,
         surface: &Rc<WlSurface>,
     ) {
-        id.set_handler(FracScaleH);
-        log_send(
+        id.set_handler(FracScaleH {
+            relay: self.relay.clone(),
+        });
+        self.relay.sent(
             "wp_fractional_scale_manager_v1.get_fractional_scale",
-            slf.try_send_get_fractional_scale(id, surface),
+            receiver.try_send_get_fractional_scale(id, surface),
         );
     }
 }
 
-struct FracScaleH;
+struct FracScaleH {
+    relay: Relay,
+}
 impl WpFractionalScaleV1Handler for FracScaleH {
-    fn handle_preferred_scale(&mut self, slf: &Rc<WpFractionalScaleV1>, scale: u32) {
-        log_send(
+    fn handle_preferred_scale(&mut self, receiver: &Rc<WpFractionalScaleV1>, scale: u32) {
+        if receiver.client().is_none() {
+            return;
+        }
+        self.relay.sent(
             "wp_fractional_scale_v1.preferred_scale",
-            slf.try_send_preferred_scale(scale),
+            receiver.try_send_preferred_scale(scale),
         );
     }
 }

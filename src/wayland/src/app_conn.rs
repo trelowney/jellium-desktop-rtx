@@ -10,12 +10,12 @@ use wayland_backend::client::Backend;
 /// from the root thread. Callers take the raw pointer only at the FFI boundary
 /// via [`AppDisplay::as_ptr`], keeping the ownership contract in the type.
 #[derive(Clone, Copy)]
-pub(crate) struct AppDisplay(NonNull<c_void>);
+pub struct AppDisplay(NonNull<c_void>);
 unsafe impl Send for AppDisplay {}
 unsafe impl Sync for AppDisplay {}
 
 impl AppDisplay {
-    pub(crate) fn as_ptr(self) -> *mut c_void {
+    pub(crate) const fn as_ptr(self) -> *mut c_void {
         self.0.as_ptr()
     }
 }
@@ -32,50 +32,61 @@ enum DisplayState {
         display: AppDisplay,
         _backend: Backend,
     },
-    Failed,
+    Failed(AppDisplayError),
 }
 
-pub(crate) struct AppConn {
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum AppDisplayError {
+    #[error("the mpv proxy has published no client fd for the app")]
+    NoClientFd,
+    #[error("libwayland-client could not be loaded")]
+    NoWaylandLib,
+    #[error("libwayland-client returned a null wl_display")]
+    NullDisplay,
+}
+
+pub struct AppConn {
     display: Mutex<DisplayState>,
 }
 
 impl AppConn {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             display: Mutex::new(DisplayState::Unattempted),
         }
     }
 }
 
-pub(crate) fn app_display(rt: &crate::runtime::WlRuntime) -> Option<AppDisplay> {
+pub fn app_display(rt: &crate::runtime::WlRuntime) -> Result<AppDisplay, AppDisplayError> {
     let mut state = rt.app_conn().display.lock();
     match &*state {
-        DisplayState::Connected { display, .. } => return Some(*display),
-        DisplayState::Failed => return None,
+        DisplayState::Connected { display, .. } => return Ok(*display),
+        DisplayState::Failed(error) => return Err(*error),
         DisplayState::Unattempted => {}
     }
-    let Some(fd) = rt.proxy().take_app_client_fd() else {
-        tracing::error!(target: "Main", "app_display: no app client fd available");
-        return None;
-    };
-    let backend = match Backend::connect(UnixStream::from(fd)) {
-        Ok(backend) => backend,
-        Err(e) => {
-            tracing::error!(target: "Main", "app_display: {e}");
-            *state = DisplayState::Failed;
-            return None;
+    let fd = rt
+        .proxy()
+        .take_app_client_fd()
+        .ok_or(AppDisplayError::NoClientFd)?;
+    let connected = Backend::connect(UnixStream::from(fd))
+        .map_err(|_| AppDisplayError::NoWaylandLib)
+        .and_then(|backend| {
+            NonNull::new(backend.display_ptr().cast::<c_void>())
+                .map(|display| (AppDisplay(display), backend))
+                .ok_or(AppDisplayError::NullDisplay)
+        });
+    let (wl_display, backend) = match connected {
+        Ok(connected) => connected,
+        Err(error) => {
+            *state = DisplayState::Failed(error);
+            return Err(error);
         }
     };
-    let Some(d) = NonNull::new(backend.display_ptr().cast::<c_void>()) else {
-        tracing::error!(target: "Main", "app_display: null wl_display");
-        *state = DisplayState::Failed;
-        return None;
-    };
-    tracing::info!(target: "Main", "app_display: connected -> {:p}", d.as_ptr());
-    let display = AppDisplay(d);
+    tracing::info!(target: "Main", "app_display: connected -> {:p}", wl_display.as_ptr());
     *state = DisplayState::Connected {
-        display,
+        display: wl_display,
         _backend: backend,
     };
-    Some(display)
+    drop(state);
+    Ok(wl_display)
 }

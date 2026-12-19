@@ -89,7 +89,7 @@ mod tests {
     impl EnvGuard {
         fn set(key: &'static str, val: &str) -> Self {
             unsafe { std::env::set_var(key, val) };
-            EnvGuard(key)
+            Self(key)
         }
     }
     impl Drop for EnvGuard {
@@ -110,7 +110,7 @@ mod tests {
                     (k, prev)
                 })
                 .collect();
-            EnvClear(saved)
+            Self(saved)
         }
     }
     impl Drop for EnvClear {
@@ -202,7 +202,9 @@ mod tests {
 
     #[test]
     fn no_args_all_unset() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _clear = EnvClear::new();
         let a = ok(&["app"]);
         assert!(a.hwdec.is_none());
@@ -284,7 +286,9 @@ mod tests {
 
     #[test]
     fn log_file_unset_vs_explicit_empty() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _clear = EnvClear::new();
         assert!(ok(&["app"]).log_file.is_none());
         assert_eq!(ok(&["app", "--log-file="]).log_file.as_deref(), Some(""));
@@ -322,14 +326,18 @@ mod tests {
 
     #[test]
     fn env_log_level_fallback() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _v = EnvGuard::set(ENV_LOG_LEVEL, "debug");
         assert_eq!(ok(&["app"]).log_level.as_deref(), Some("debug"));
     }
 
     #[test]
     fn env_cli_flag_overrides_env() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _v = EnvGuard::set(ENV_LOG_LEVEL, "debug");
         assert_eq!(
             ok(&["app", "--log-level", "info"]).log_level.as_deref(),
@@ -339,7 +347,9 @@ mod tests {
 
     #[test]
     fn env_config_dir_fallback() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _v = EnvGuard::set(ENV_CONFIG_DIR, "/tmp/jfd-cfg");
         assert_eq!(ok(&["app"]).config_dir.as_deref(), Some("/tmp/jfd-cfg"));
     }
@@ -348,7 +358,7 @@ mod tests {
     // links them to the consts, so guard the drift here.
     #[test]
     fn const_defaults_match_help_text() {
-        assert_eq!(jfn_config::HWDEC_DEFAULT, "auto");
+        assert_eq!(jfn_config::Hwdec::default().as_str(), "auto");
         assert_eq!(crate::app::DEFAULT_LOG_FILTER, "info");
     }
 }
